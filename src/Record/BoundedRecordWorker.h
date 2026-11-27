@@ -332,6 +332,23 @@ public:
         return !failure;
     }
     void close() { std::lock_guard<std::mutex> lock(_state->mutex); _state->stop = true; _state->ready.notify_one(); }
+    // 살아 있는 작업자 수(대기·처리·drain·마감 중 포함). 마감(finalize)을 끝내고 슬롯을 반납하면 줄어든다.
+    static unsigned liveWorkers() { return slots().load(); }
+    // 프로세스 종료 대기. 작업자 스레드는 detach 라 main 이 반환하면 마감(남은 큐 쓰기·moov·숨김 파일 이름 바꾸기) 중에
+    // 끊긴다(2026-11-27 0.50 64채널 중 23채널이 「.날짜-시각.mp4」 숨김 파일로 남아 약 4분이 재생에서 빠짐).
+    // 모든 작업자가 슬롯을 반납하거나 timeout_ms 가 지날 때까지 기다리고 남은 수를 돌려준다(0 = 전부 마감).
+    // 소유자(녹화기)가 아직 살아 있어 close() 되지 않은 작업자는 마감하지 않으므로 상한까지 기다린 뒤 남은 수로 드러난다.
+    // 상한은 서비스 정지 유예(docker stop 기본 10초·nssm AppStopMethodConsole 10초)보다 짧게 잡는다.
+    static unsigned waitForAll(long long timeout_ms, long long* waited_ms = nullptr) {
+        const auto begin = now();
+        unsigned left = slots().load();
+        while (left && now() - begin < timeout_ms) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            left = slots().load();
+        }
+        if (waited_ms) *waited_ms = now() - begin;
+        return left;
+    }
 
 private:
     // mutex 보유 상태에서 호출. 보고할 게 있으면 필드 문자열을 돌려준다(로그 출력은 락 밖에서).

@@ -27,6 +27,7 @@
 #include "WebApi.h"
 #include "WebHook.h"
 #include "KeyframeRelay.h"
+#include "Record/BoundedRecordWorker.h"
 
 #if defined(ENABLE_WEBRTC)
 #include "../webrtc/WebRtcTransport.h"
@@ -539,6 +540,23 @@ int start_main(int argc,char *argv[]) {
         sem.wait();
     }
     unInstallWebApi();
+    // 녹화 마감 대기(2026-11-27 0.50 실측): 위에서 서버·프록시를 내려 녹화기들이 close 됐지만 작업자 스레드는 detach 라
+    // 여기서 바로 반환하면 남은 큐를 쓰고 moov 를 닫고 숨김 파일(.시각.mp4)을 정식 이름으로 바꾸던 작업자가 프로세스 종료와
+    // 함께 끊긴다(64채널 중 23채널이 숨김 파일로 남아 직전 약 4분이 재생에서 빠짐). 상한 8초 = docker stop 기본 10초·
+    // nssm AppStopMethodConsole 10초 안에 아래 1초 대기까지 끝나게. 웹훅 해제 전이라 마감된 세그먼트의 on_record_mp4 도 나간다.
+    {
+        static constexpr long long kRecordShutdownWaitMs = 8000;
+        const auto live = BoundedRecordWorker::liveWorkers();
+        long long waited_ms = 0;
+        const auto left = BoundedRecordWorker::waitForAll(kRecordShutdownWaitMs, &waited_ms);
+        if (left) {
+            WarnL << "[record-shutdown] workers_at_start=" << live << " remaining=" << left << " waited_ms=" << waited_ms
+                  << " timeout_ms=" << kRecordShutdownWaitMs << " reason=finalize_not_done_in_time (unfinished segments stay as hidden .mp4)";
+        } else {
+            InfoL << "[record-shutdown] workers_at_start=" << live << " remaining=0 waited_ms=" << waited_ms
+                  << " timeout_ms=" << kRecordShutdownWaitMs;
+        }
+    }
     unInstallWebHook();
     onProcessExited();
 
