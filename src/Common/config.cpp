@@ -204,12 +204,15 @@ const string kForbidCacheSuffix = HTTP_FIELD "forbidCacheSuffix";
 const string kForwardedIpHeader = HTTP_FIELD "forwarded_ip_header";
 const string kAllowCrossDomains = HTTP_FIELD "allow_cross_domains";
 const string kAllowIPRange = HTTP_FIELD "allow_ip_range";
+const string kMaxSendQueueMB = HTTP_FIELD "maxSendQueueMB";
 
 static onceToken token([]() {
     mINI::Instance()[kSendBufSize] = 64 * 1024;
     mINI::Instance()[kMaxReqSize] = 4 * 10240;
     mINI::Instance()[kMaxUploadSize] = 1024ULL * 1024 * 1024;
     mINI::Instance()[kKeepAliveSecond] = 15;
+    // 8MiB = 8Mbps 라이브 약 8초 분량. 그보다 밀린 시청 연결은 이미 실시간이 아니다(0.60 2026-11-30 실측 근거).
+    mINI::Instance()[kMaxSendQueueMB] = 8;
     mINI::Instance()[kDirMenu] = true;
     mINI::Instance()[kVirtualPath] = "";
     mINI::Instance()[kCharSet] = "utf-8";

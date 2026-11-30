@@ -11,6 +11,7 @@
 #ifndef SRC_HTTP_HTTPSESSION_H_
 #define SRC_HTTP_HTTPSESSION_H_
 
+#include <deque>
 #include <functional>
 #include "Network/Session.h"
 #include "Rtmp/FlvMuxer.h"
@@ -45,6 +46,7 @@ public:
     using HttpAccessPathInvoker = std::function<void(const std::string &errMsg,const std::string &accessPath, int cookieLifeSecond)>;
 
     HttpSession(const toolkit::Socket::Ptr &pSock);
+    ~HttpSession() override;
 
     void onRecv(const toolkit::Buffer::Ptr &) override;
     void onError(const toolkit::SockException &err) override;
@@ -152,6 +154,14 @@ private:
     // Set socket flag
     void setSocketFlags();
 
+    // 느린 시청 연결 상한(EdgeFlowAI 2026-11-30, docs/LIVE_STREAMING_PROTOCOL.md 「느린 시청 연결 상한·할당기·반환」).
+    // 라이브 송신 버퍼 크기를 FIFO 로 기억하고, 소켓에 남은 버퍼 개수(getSendBufferCount)만큼만 남겨 대기 바이트를 얻는다.
+    void trackLiveSend(size_t bytes);
+    uint64_t liveSendQueueBytes();
+    void checkLiveSendQueue();
+    void beginLiveSendBurst();
+    void endLiveSendBurst();
+
 protected:
     MediaInfo _media_info;
 
@@ -185,6 +195,14 @@ private:
     uint64_t _fmp4_callback_at=0,_fmp4_write_at=0,_fmp4_begin_at=0;
     bool _fmp4_diagnostic_logged=false;
     bool _fmp4_diagnostic_attached=false;
+    // 느린 시청 연결 상한 상태. 모두 세션 poller 스레드에서만 만진다.
+    std::deque<uint32_t> _live_send_sizes; // 소켓에 아직 남은(것으로 보는) 라이브 송신 버퍼 크기, 오래된 것이 앞
+    uint64_t _live_send_bytes = 0;         // _live_send_sizes 합 = 송신 대기 바이트(추정)
+    uint64_t _live_send_allowance = 0;     // 첫 연결 GOP 캐시 몫 허용 — 대기가 줄어드는 만큼 함께 줄어든다
+    uint64_t _live_send_peak = 0;          // 이 연결이 쥐었던 최대 대기 바이트(소멸 때 malloc_trim 판단)
+    bool _live_send_burst = false;         // 링 attach 직후 캐시를 한꺼번에 쓰는 중(이때는 판정하지 않는다)
+    bool _live_send_closed = false;        // 상한으로 끊음 — 더는 소켓 대기열에 쌓지 않는다
+    bool _live_counted = false;            // 라이브 HTTP 시청 세션 수에 셌는지
     // 处理content数据的callback  [AUTO-TRANSLATED:38890e8d]
     // Callback to handle content data
     std::function<bool (const char *data,size_t len) > _on_recv_body;

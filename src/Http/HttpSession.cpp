@@ -19,17 +19,145 @@
 #include "Rtsp/RtspInputProgress.h"
 #include "Util/base64.h"
 #include "Util/SHA1.h"
+#include <atomic>
+#include <mutex>
+#if defined(__GLIBC__)
+#include <malloc.h> // malloc_trim — 시청이 끝난 뒤 비운 힙 반환(EdgeFlowAI)
+#include <unistd.h> // sysconf(_SC_PAGESIZE)
+#endif
 
 using namespace std;
 using namespace toolkit;
 
 namespace mediakit {
 
+// ---- 느린 시청 연결 상한·할당기 반환(EdgeFlowAI 2026-11-30) ----
+// 0.60 실측: HTTP-fMP4 8Mbps x 96~128 연결이 병목 링크(668Mbps)를 넘자 미디어 RSS 0.3→7.1GB, 시청을 다 끊은 뒤에도 5.2GB 잔류.
+// 객체 수는 기준선으로 돌아와 누수가 아니라 (a) 느린 연결의 송신 대기 무제한 + (b) glibc 아레나가 비운 힙을 돌려주지 않음이었다.
+// 상세: docs/LIVE_STREAMING_PROTOCOL.md 「느린 시청 연결 상한·할당기·반환」.
+static std::atomic<size_t> s_live_http_sessions{0};     // 지금 살아 있는 라이브 HTTP 시청 세션 수(FLV/TS/fMP4, 웹소켓 포함)
+static std::atomic<uint64_t> s_trim_debt_bytes{0};      // 큰 대기를 쥐었다 소멸한 세션들의 대기 최대치 합(반환 묶음 기준)
+static const uint64_t kTrimSessionQueueBytes = 32ULL << 20; // 이 이상 쥐었던 세션은 「큰 큐 세션」
+static const uint64_t kTrimDebtBytes = 256ULL << 20;        // 큰 큐 세션 몫이 이만큼 모일 때마다 1회 반환(폭주 때 반환 남발 방지)
+
+#if defined(__GLIBC__)
+static uint64_t currentRssMB() {
+    FILE *fp = fopen("/proc/self/statm", "r");
+    if (!fp) return 0;
+    unsigned long total = 0, resident = 0;
+    const int n = fscanf(fp, "%lu %lu", &total, &resident);
+    fclose(fp);
+    if (n != 2) return 0;
+    return uint64_t(resident) * uint64_t(sysconf(_SC_PAGESIZE)) / (1024 * 1024);
+}
+#endif
+
+// 상태 전이 때만 부른다(주기 호출 없음). glibc 가 아니면(Windows 는 정적 mimalloc) 아무것도 하지 않는다.
+static void releaseFreedHeap(const char *reason, uint64_t queue_peak, size_t live_sessions) {
+#if defined(__GLIBC__)
+    static std::mutex s_mtx;
+    std::unique_lock<std::mutex> lock(s_mtx, std::try_to_lock);
+    // 다른 poller 가 지금 반환 중이면 건너뛴다 — 같은 효과다(조용한 무시가 아니라 의도된 합치기).
+    if (!lock.owns_lock()) return;
+    const auto before = currentRssMB();
+    Ticker ticker;
+    const int released = malloc_trim(0);
+    InfoL << "[http-malloc-trim] reason=" << reason << ", live_http_sessions=" << live_sessions
+          << ", session_queue_peak_bytes=" << queue_peak << ", rss_before_mb=" << before
+          << ", rss_after_mb=" << currentRssMB() << ", released=" << released << ", elapsed_ms=" << ticker.elapsedTime();
+#else
+    (void)reason; (void)queue_peak; (void)live_sessions;
+#endif
+}
+
+// 끊을 때마다 찍으면 링크 포화 때 수백 줄이 쏟아진다 — 1분에 한 줄, 그 사이 끊긴 수는 다음 줄에 합쳐 낸다.
+// (끊긴 연결마다 onError 의 「FLV/TS/FMP4播放器断开: http live send queue over limit」 줄은 따로 남는다.)
+static void logSlowConsumer(const string &stream, const string &peer, uint64_t queued, size_t packets,
+                            uint64_t limit, uint64_t allowance, uint64_t lifetime_ms) {
+    static std::mutex s_mtx;
+    static uint64_t s_last_ms = 0, s_suppressed = 0, s_total = 0;
+    std::lock_guard<std::mutex> lock(s_mtx);
+    ++s_total;
+    const auto now = getCurrentMillisecond();
+    if (s_last_ms && now - s_last_ms < 60 * 1000) {
+        ++s_suppressed;
+        return;
+    }
+    WarnL << "[http-slow-consumer] 송신 대기 상한 초과로 시청 연결 끊음 stream=" << stream << ", peer=" << peer
+          << ", queue_bytes=" << queued << ", queue_packets=" << packets << ", limit_bytes=" << limit
+          << ", gop_allowance_bytes=" << allowance << ", lifetime_ms=" << lifetime_ms
+          << ", suppressed_since_last_log=" << s_suppressed << ", total_since_start=" << s_total;
+    s_last_ms = now;
+    s_suppressed = 0;
+}
+
 HttpSession::HttpSession(const Socket::Ptr &pSock) : Session(pSock) {
     // 设置默认参数  [AUTO-TRANSLATED:ae5b72e6]
     // Set default parameters
     setMaxReqSize(0);
     setTimeoutSec(0);
+}
+
+HttpSession::~HttpSession() {
+    if (!_live_counted) return;
+    const size_t left = --s_live_http_sessions;
+    const bool large = _live_send_closed || _live_send_peak >= kTrimSessionQueueBytes;
+    const uint64_t debt = large ? (s_trim_debt_bytes += _live_send_peak) : 0;
+    if (left == 0) {
+        // 라이브 시청이 모두 끝난 전이 — 시청 중 쌓였던 송신 대기 힙을 돌려준다.
+        s_trim_debt_bytes = 0;
+        releaseFreedHeap("last-live-http-session", _live_send_peak, left);
+    } else if (large && debt >= kTrimDebtBytes) {
+        s_trim_debt_bytes = 0;
+        releaseFreedHeap("large-send-queue-sessions", _live_send_peak, left);
+    }
+}
+
+void HttpSession::trackLiveSend(size_t bytes) {
+    // TLS 는 암호화 단위로 버퍼가 나뉘어 개수 대응이 맞지 않는다 — 상한 대상에서 뺀다(기존 keepAliveSecond 송신 시간 상한만).
+    if (!_is_live_stream || !bytes || overSsl()) return;
+    const auto kept = uint32_t((std::min)(bytes, size_t(UINT32_MAX)));
+    _live_send_sizes.push_back(kept);
+    _live_send_bytes += kept;
+}
+
+uint64_t HttpSession::liveSendQueueBytes() {
+    // 소켓 송신 큐는 FIFO 다. 남은 버퍼 개수만큼 최근 것만 남기면 그 합이 대기 바이트다
+    // (반쯤 보낸 버퍼는 통째로 센다 — 약간 크게 잡히는 쪽).
+    const auto count = getSock()->getSendBufferCount();
+    while (_live_send_sizes.size() > count) {
+        _live_send_bytes -= _live_send_sizes.front();
+        _live_send_sizes.pop_front();
+    }
+    return _live_send_bytes;
+}
+
+void HttpSession::beginLiveSendBurst() {
+    _live_send_burst = true;
+}
+
+void HttpSession::endLiveSendBurst() {
+    // 링 attach 는 GOP 캐시를 그 자리에서 한꺼번에 쓴다. 그때 남은 대기를 이 연결의 허용 몫으로 둔다
+    // (큰 GOP·높은 비트레이트 카메라에서 첫 연결이 바로 끊기지 않게). 몫은 대기가 줄어드는 만큼 줄어든다.
+    _live_send_burst = false;
+    if (_live_send_closed || overSsl()) return;
+    _live_send_allowance = liveSendQueueBytes();
+    if (_live_send_allowance > _live_send_peak) _live_send_peak = _live_send_allowance;
+}
+
+void HttpSession::checkLiveSendQueue() {
+    if (!_is_live_stream || _live_send_burst || _live_send_closed || overSsl()) return;
+    const auto queued = liveSendQueueBytes();
+    if (queued > _live_send_peak) _live_send_peak = queued;
+    if (queued < _live_send_allowance) _live_send_allowance = queued;
+    GET_CONFIG(uint32_t, max_mb, Http::kMaxSendQueueMB);
+    if (!max_mb) return;
+    const uint64_t limit = uint64_t(max_mb) * 1024 * 1024 + _live_send_allowance;
+    if (queued <= limit) return;
+    _live_send_closed = true;
+    logSlowConsumer(_media_info.shortUrl(), get_peer_ip() + ":" + to_string(get_peer_port()), queued,
+                    getSock()->getSendBufferCount(), limit, _live_send_allowance, _ticker.createdTime());
+    shutdown(SockException(Err_shutdown, "http live send queue over limit"));
 }
 
 void HttpSession::onHttpRequest_HEAD() {
@@ -449,6 +577,10 @@ bool HttpSession::checkLiveStream(const string &schema, const string &url_suffix
                 strong_self->sendNotFound(close_flag);
             } else {
                 strong_self->_is_live_stream = true;
+                if (!strong_self->_live_counted) {
+                    strong_self->_live_counted = true;
+                    ++s_live_http_sessions;
+                }
                 // 触发回调  [AUTO-TRANSLATED:ae2ff258]
                 // Trigger callback
                 cb(src);
@@ -525,6 +657,8 @@ bool HttpSession::checkLiveStreamFMP4(const function<void()> &cb) {
             }
             strong_self->shutdown(SockException(Err_shutdown, "fmp4 ring buffer detached"));
         });
+        // setReadCB 는 GOP 캐시를 그 자리에서 한꺼번에 내보낸다 — 그 몫은 느린 연결 판정에서 따로 허용한다.
+        beginLiveSendBurst();
         _fmp4_reader->setReadCB([weak_self, timeline, timeline_failed](const FMP4MediaSource::RingDataType &fmp4_list) {
             auto strong_self = weak_self.lock();
             if (!strong_self) {
@@ -534,13 +668,14 @@ bool HttpSession::checkLiveStreamFMP4(const function<void()> &cb) {
             }
             ++strong_self->_fmp4_callbacks;
             strong_self->_fmp4_callback_at=getCurrentMillisecond();
-            if (*timeline_failed) return;
+            // 송신 대기 상한으로 끊은 연결은 변환·사본을 더 만들지 않는다.
+            if (*timeline_failed || strong_self->_live_send_closed) return;
             size_t i = 0;
             auto size = fmp4_list->size();
             fmp4_list->for_each([&](const FMP4Packet::Ptr &packet) {
                 ++strong_self->_fmp4_packets;
                 ++i;
-                if (*timeline_failed) return;
+                if (*timeline_failed || strong_self->_live_send_closed) return;
                 if (!timeline->active()) {
                     strong_self->onWrite(packet, i == size);
                     return;
@@ -565,6 +700,7 @@ bool HttpSession::checkLiveStreamFMP4(const function<void()> &cb) {
                 strong_self->onWrite(std::make_shared<BufferString>(std::move(translated)), i == size);
             });
         });
+        endLiveSendBurst();
     });
 }
 
@@ -604,6 +740,7 @@ bool HttpSession::checkLiveStreamTS(const function<void()> &cb) {
             }
             strong_self->shutdown(SockException(Err_shutdown, "ts ring buffer detached"));
         });
+        beginLiveSendBurst(); // GOP 캐시 몫 허용(fMP4 와 같음)
         _ts_reader->setReadCB([weak_self](const TSMediaSource::RingDataType &ts_list) {
             auto strong_self = weak_self.lock();
             if (!strong_self) {
@@ -615,6 +752,7 @@ bool HttpSession::checkLiveStreamTS(const function<void()> &cb) {
             auto size = ts_list->size();
             ts_list->for_each([&](const TSPacket::Ptr &ts) { strong_self->onWrite(ts, ++i == size); });
         });
+        endLiveSendBurst();
     });
 }
 
@@ -654,7 +792,10 @@ bool HttpSession::checkLiveStreamFlv(const function<void()> &cb) {
             }
         }
 
+        // FlvMuxer::start 는 이 poller 에서 부르면 링 attach·GOP 캐시 송신을 그 자리에서 끝낸다 — 그 몫 허용(fMP4 와 같음).
+        beginLiveSendBurst();
         start(getPoller(), rtmp_src, start_pts);
+        endLiveSendBurst();
     });
 }
 
@@ -1006,6 +1147,8 @@ void HttpSession::setSocketFlags() {
 }
 
 void HttpSession::onWrite(const Buffer::Ptr &buffer, bool flush) {
+    // 송신 대기 상한으로 끊은 연결: 닫힌 소켓 대기열에 더 쌓지 않는다(세션이 소멸할 때까지 메모리를 쥐지 않게).
+    if (_live_send_closed) return;
     if (_fmp4_source_diagnostic) {
         ++_fmp4_writes;
         _fmp4_write_bytes+=buffer->size();
@@ -1021,6 +1164,7 @@ void HttpSession::onWrite(const Buffer::Ptr &buffer, bool flush) {
     if (!_live_over_websocket) {
         _total_bytes_usage += buffer->size();
         const auto send_result=send(buffer);
+        trackLiveSend(buffer->size());
         if (_fmp4_source_diagnostic && send_result<0) ++_fmp4_send_failures;
     } else {
         WebSocketHeader header;
@@ -1035,12 +1179,16 @@ void HttpSession::onWrite(const Buffer::Ptr &buffer, bool flush) {
         // 本次刷新缓存后，下次不用刷新缓存  [AUTO-TRANSLATED:f56139f7]
         // After this cache flush, the next time you don't need to flush the cache
         HttpSession::setSendFlushFlag(false);
+        // 한 묶음을 다 쓰고 소켓에 밀어 넣은 뒤에 판정한다(묶음 중간의 일시적 대기로 끊지 않게).
+        checkLiveSendQueue();
     }
 }
 
 void HttpSession::onWebSocketEncodeData(Buffer::Ptr buffer) {
     _total_bytes_usage += buffer->size();
+    const auto bytes = buffer->size();
     send(std::move(buffer));
+    trackLiveSend(bytes); // 라이브 웹소켓(FLV/TS/fMP4 over ws)만 센다 — trackLiveSend 가 _is_live_stream 으로 거른다
 }
 
 void HttpSession::onWebSocketDecodeComplete(const WebSocketHeader &header_in) {

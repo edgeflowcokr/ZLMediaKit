@@ -400,6 +400,9 @@ extern const std::string kAllowCrossDomains;
 // 允许访问http api和http文件索引的ip地址范围白名单，置空情况下不做限制  [AUTO-TRANSLATED:ab939863]
 // Whitelist of IP address ranges allowed to access HTTP API and HTTP file index. No restrictions are imposed when empty
 extern const std::string kAllowIPRange;
+// 라이브(HTTP-FLV/TS/fMP4, 웹소켓 포함) 한 연결의 송신 대기 상한(MiB, EdgeFlowAI). 넘으면 그 연결을 끊는다. 0=끔.
+// 시청자가 첫 연결 때 받는 GOP 캐시 몫은 따로 허용하고, 그 몫은 대기가 줄어드는 만큼 함께 줄어든다(HttpSession::checkLiveSendQueue).
+extern const std::string kMaxSendQueueMB;
 } // namespace Http
 
 // //////////SHELL配置///////////  [AUTO-TRANSLATED:f023ec45]
