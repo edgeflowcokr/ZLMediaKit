@@ -175,6 +175,19 @@ string getVhost(const HttpArgs &value) {
 
 static atomic<uint64_t> s_hook_index { 0 };
 
+// EdgeFlowAI: 훅 로그용 주소 — 쿼리(?secret= 등)·조각(#)을 떼고 주소만 남긴다.
+// 훅 url 에는 백엔드 인증용 secret 이 쿼리로 붙고, 본문(on_server_started)에는 전체 설정(api.secret 포함)이 실리므로
+// 로그에는 url 쿼리와 본문을 남기지 않는다(본문은 길이만).
+static string hookUrlForLog(const string &url) {
+    return url.substr(0, url.find_first_of("?#"));
+}
+
+// EdgeFlowAI: parse_http_response 의 오류 문자열은 endl 로 끝나므로 로그 한 줄에 넣기 전에 끝 줄바꿈을 뗀다.
+static string trimLineEnd(const string &str) {
+    auto end = str.find_last_not_of("\r\n");
+    return end == string::npos ? string() : str.substr(0, end + 1);
+}
+
 void do_http_hook(const string &url, const ArgsType &body, const function<void(const Value &, const string &)> &func, uint32_t retry) {
     GET_CONFIG(string, mediaServerId, General::kMediaServerId);
     GET_CONFIG(float, hook_timeoutSec, Hook::kTimeoutSec);
@@ -193,13 +206,16 @@ void do_http_hook(const string &url, const ArgsType &body, const function<void(c
         requester->addHeader("X-VHOST", vhost);
     }
     Ticker ticker;
-    requester->startRequester(url, [url, func, bodyStr, body, requester, ticker, retry](const SockException &ex, const Parser &res) mutable {
+    auto body_len = bodyStr.size();
+    requester->startRequester(url, [url, func, body_len, body, requester, ticker, retry](const SockException &ex, const Parser &res) mutable {
         onceToken token(nullptr, [&]() mutable { requester.reset(); });
         parse_http_response(ex, res, [&](const Value &obj, const string &err, bool should_retry) {
             if (!err.empty()) {
                 // hook失败  [AUTO-TRANSLATED:68231f46]
                 // Hook failed
-                WarnL << "hook " << url << " " << ticker.elapsedTime() << "ms,failed" << err << ":" << bodyStr;
+                // EdgeFlowAI: url 쿼리(secret)·본문(설정 전체)은 찍지 않는다 — 소요 시간·오류 분류(HTTP 상태 포함)·본문 길이·남은 재시도만.
+                WarnL << "hook " << hookUrlForLog(url) << " " << ticker.elapsedTime() << "ms,failed" << trimLineEnd(err)
+                      << ",body_len:" << body_len << ",retry_left:" << retry << ",should_retry:" << should_retry;
 
                 if (retry-- > 0 && should_retry) {
                     requester->getPoller()->doDelayTask(MAX(retry_delay, 0.0) * 1000, [url, body, func, retry] {
@@ -214,7 +230,8 @@ void do_http_hook(const string &url, const ArgsType &body, const function<void(c
             } else if (ticker.elapsedTime() > 500) {
                 // hook成功，但是hook响应超过500ms，打印警告日志  [AUTO-TRANSLATED:e03557aa]
                 // Hook succeeded, but hook response exceeded 500ms, print warning log
-                DebugL << "hook " << url << " " << ticker.elapsedTime() << "ms,success:" << bodyStr;
+                // EdgeFlowAI: 느린 성공도 url 쿼리·본문 없이 소요 시간·본문 길이만.
+                DebugL << "hook " << hookUrlForLog(url) << " " << ticker.elapsedTime() << "ms,success,body_len:" << body_len;
             }
 
             if (func) {
