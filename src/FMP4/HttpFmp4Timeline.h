@@ -69,7 +69,15 @@ public:
     // Bad metadata stops this reader instead of mixing translated and absolute
     // timestamps. Packet limit is 32 MiB, with at most 1024 boxes per container.
     bool translate(const std::string &packet, std::string &out) {
-        if (!_active) { out = packet; return true; }
+        return translate(packet.data(), packet.size(), out);
+    }
+
+    // 포인터 판(EdgeFlowAI 2026-11-30): 공유 링 조각을 임시 std::string 으로 복사하지 않고 바로 읽는다.
+    // 연결마다 만드는 사본은 out 하나뿐이다(전에는 packet->toString() 사본 + out 사본 = 연결당 두 벌).
+    // 0.60 실측: HTTP-fMP4 128연결이 링크를 넘을 때 연결별 송신 대기 사본이 시청자 수에 비례해 쌓였다.
+    bool translate(const char *data, size_t size, std::string &out) {
+        const Bytes packet(data, size);
+        if (!_active) { out.assign(data, size); return true; }
         if (packet.size() > 32 * 1024 * 1024) return false;
         std::vector<Box> top;
         if (!boxes(packet, 0, packet.size(), top)) return false;
@@ -110,7 +118,7 @@ public:
         if (!found) return false;
         if (!_anchored) for (const auto &field : fields) if (field.value < candidate) candidate = field.value;
         for (const auto &field : fields) if (field.value < candidate) return false;
-        out = packet;
+        out.assign(data, size);
         for (const auto &field : fields) write(out, field.offset, field.width, field.value - candidate);
         _base = candidate;
         _anchored = true;
@@ -120,7 +128,16 @@ public:
 private:
     struct Box { size_t payload, end; std::string type; };
     struct Field { size_t offset, width; uint64_t value; };
-    static uint64_t read(const std::string &s, size_t pos, size_t width) {
+    // 읽기 전용 바이트 범위(C++11 이라 string_view 대신). std::string 에서 암묵 변환된다.
+    struct Bytes {
+        Bytes(const char *data, size_t size) : p(data), n(size) {}
+        Bytes(const std::string &s) : p(s.data()), n(s.size()) {}
+        char operator[](size_t i) const { return p[i]; }
+        size_t size() const { return n; }
+        const char *p;
+        size_t n;
+    };
+    static uint64_t read(const Bytes &s, size_t pos, size_t width) {
         uint64_t value = 0;
         for (size_t i = 0; i < width; ++i) value = (value << 8) | uint8_t(s[pos + i]);
         return value;
@@ -128,7 +145,7 @@ private:
     static void write(std::string &s, size_t pos, size_t width, uint64_t value) {
         for (size_t i = width; i; --i) { s[pos + i - 1] = char(value & 255); value >>= 8; }
     }
-    static bool boxes(const std::string &s, size_t pos, size_t end, std::vector<Box> &out) {
+    static bool boxes(const Bytes &s, size_t pos, size_t end, std::vector<Box> &out) {
         while (pos < end) {
             if (end - pos < 8 || out.size() >= 1024) return false;
             auto size = read(s, pos, 4);
@@ -138,12 +155,12 @@ private:
                 size = read(s, pos + 8, 8); header = 16;
             }
             if (size < header || size > end - pos) return false;
-            out.push_back({pos + header, pos + size_t(size), s.substr(pos + 4, 4)});
+            out.push_back({pos + header, pos + size_t(size), std::string(s.p + pos + 4, 4)});
             pos += size_t(size);
         }
         return true;
     }
-    static bool children(const std::string &s, const Box &box, std::vector<Box> &out) {
+    static bool children(const Bytes &s, const Box &box, std::vector<Box> &out) {
         return boxes(s, box.payload, box.end, out);
     }
     static const Box *one(const std::vector<Box> &list, const char *type) {
@@ -154,7 +171,7 @@ private:
         }
         return result;
     }
-    static bool timeField(const std::string &s, const Box &box, size_t relative, Field &field) {
+    static bool timeField(const Bytes &s, const Box &box, size_t relative, Field &field) {
         if (box.end - box.payload < 4) return false;
         const auto version = uint8_t(s[box.payload]);
         const size_t width = version == 0 ? 4 : 8;

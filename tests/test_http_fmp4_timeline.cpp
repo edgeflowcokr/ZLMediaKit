@@ -35,6 +35,18 @@ int main(int argc, char **argv) {
     const auto old = fragment(853098);
     check(t.translate(old, out) && out == fragment(0) && t.base() == 853098, "late_connection_first_fragment_and_index_start_zero");
     check(old == fragment(853098), "shared_input_not_mutated");
+    {
+        // 포인터 판(HttpSession 이 공유 링 조각을 복사 없이 넘기는 경로)은 문자열 판과 바이트 단위로 같아야 한다.
+        HttpFmp4Timeline by_string, by_pointer; std::string a, b;
+        by_string.configure(init()); by_pointer.configure(init());
+        const auto next = fragment(853131);
+        const bool same = by_string.translate(old, a) && by_pointer.translate(old.data(), old.size(), b) && a == b
+                          && by_string.translate(next, a) && by_pointer.translate(next.data(), next.size(), b) && a == b
+                          && a == fragment(33) && by_pointer.base() == 853098;
+        const auto kept = b;
+        const auto cut = next.substr(0, next.size() - 1);
+        check(same && !by_pointer.translate(cut.data(), cut.size(), b) && b == kept, "pointer_overload_matches_string_overload");
+    }
     check(t.translate(fragment(853131), out) && out == fragment(33), "second_fragment_keeps_actual_delta");
     check(t.translate(fragment(853731), out) && out == fragment(633), "long_real_gap_is_not_compressed");
     const auto saved = out;

@@ -553,7 +553,8 @@ bool HttpSession::checkLiveStreamFMP4(const function<void()> &cb) {
                     }
                 }
                 std::string translated;
-                if (packet->size() > 32 * 1024 * 1024 || !timeline->translate(packet->toString(), translated)) {
+                // 공유 링 조각을 직접 읽는다(toString() 임시 사본 없음) — 연결별 사본은 translated 하나.
+                if (packet->size() > 32 * 1024 * 1024 || !timeline->translate(packet->data(), packet->size(), translated)) {
                     *timeline_failed = true;
                     WarnP(strong_self) << "HTTP fMP4 connection timeline rejected malformed or regressing fragment"
                                       << ", bytes=" << packet->size() << ", base=" << timeline->base();
