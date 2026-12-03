@@ -91,6 +91,7 @@ private:
             throw std::runtime_error("event clip storage queue unavailable");
     }
 public:
+    auto completion() const { return worker_.completion(); }
     explicit AsyncEventMP4(std::function<void(const char*)> report,
                            BoundedRecordWorker::Observer observe = nullptr)
         : observe_(observe),

@@ -2092,6 +2092,21 @@ void installWebApi() {
         });
     });
 
+#if defined(ENABLE_MP4)
+    // 스트림 소멸 뒤에도 이어지는 연속·이벤트 MP4 디스크 쓰기 및 파일 마감을 확인한다.
+    api_regist("/index/api/getRecordDrainStatus", [](API_ARGS_MAP) {
+        CHECK_SECRET();
+        CHECK_ARGS("vhost", "app", "stream");
+        std::string vhost = allArgs["vhost"];
+        GET_CONFIG(bool, enable_vhost, General::kEnableVhost);
+        if (!enable_vhost) {
+            vhost = DEFAULT_VHOST;
+        }
+        const MediaTuple tuple{vhost, allArgs["app"], allArgs["stream"], ""};
+        val["pending"] = static_cast<Json::UInt64>(MultiMediaSourceMuxer::pendingRecordWorkers(tuple));
+    });
+#endif
+
     // 연속 mp4 녹화의 현재 조각을 다음 키프레임에서 닫고 새 조각을 연다(백엔드가 최근 구간 재생 직전에 요청).
     // 현재 조각이 min_age_sec(기본 10초) 미만이면 무시한다. 응답 result: requested | too_young | no_file | no_recorder.
     // 실제 마감 완료는 on_record_mp4 훅으로 알려진다(이 API 는 요청만 접수).

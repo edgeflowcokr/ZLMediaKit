@@ -15,6 +15,7 @@
 #include "Util/File.h"
 #include "Record/AsyncMP4Recorder.h"
 #include "Record/AsyncEventMP4.h"
+#include "Record/RecordDrainTracker.h"
 
 using namespace std;
 using namespace toolkit;
@@ -511,6 +512,8 @@ std::string MultiMediaSourceMuxer::startRecord(const std::string &file_path, int
         else InfoL << "[event-recording-queue] path=" << path << " " << fields;
     });
 
+    RecordDrainTracker::instance().add({_tuple.vhost, _tuple.app, _tuple.stream}, muxer, muxer->completion());
+
     // 이력은 파일을 열기 전에 계획(검증·자르기)한다: 표현 불가면 여기서 예외가 나가 빈 mp4 가 남지 않는다.
     bool have_history = false;
     AsyncEventMP4::HistoryPlan history_plan;
@@ -733,6 +736,10 @@ bool MultiMediaSourceMuxer::isRecording(Recorder::type type) {
         case Recorder::type_ts: return !!_ts;
         default: return false;
     }
+}
+
+size_t MultiMediaSourceMuxer::pendingRecordWorkers(const MediaTuple &tuple) {
+    return RecordDrainTracker::instance().pending({tuple.vhost, tuple.app, tuple.stream});
 }
 
 bool MultiMediaSourceMuxer::getRecordQueueStats(BoundedRecordWorker::Stats &out) {

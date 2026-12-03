@@ -269,6 +269,10 @@ public:
     BoundedRecordWorker(const BoundedRecordWorker&) = delete;
     BoundedRecordWorker& operator=(const BoundedRecordWorker&) = delete;
     const Limits& limits() const { return _state->limits; }
+    // 소유 녹화기가 해제되어도 쓰기·마감이 끝날 때까지 작업자 스레드가 상태를 보존한다.
+    std::weak_ptr<const std::atomic<long long>> completion() const {
+        return std::shared_ptr<const std::atomic<long long>>(_state, &_state->finished);
+    }
     // 허용시간 안의 느린 디스크 호출은 실패가 아니다(SMR 정지). 넘기면 실패로 본다.
     bool healthy() const {
         const auto started = _state->started.load();
