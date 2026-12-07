@@ -259,6 +259,10 @@ public:
     // 「RTP 시간표 직접」: ntp_stamp 를 SR/NTP 가 아니라 펼친(64비트) RTP 시각으로 정한다(rtp_direct_stamp 프록시 옵션).
     void setDirectStamp(bool enable) { _direct_stamp = enable; resetDirectStamp(); }
     bool directStamp() const { return _direct_stamp; }
+    // SR 시계 경고에 붙일 출처 이름(스트림·트랙).
+    void setLogTag(std::string tag) { _ntp_stamp.setLogTag(std::move(tag)); }
+    // 같은 출처 트랙끼리 시계 영역을 공유한다(RtpMultiReceiver 가 소유).
+    void setClockDomain(NtpClockDomain *domain) { _ntp_stamp.setClockDomain(domain); }
 
 protected:
     virtual void onRtpSorted(RtpPacket::Ptr rtp) {}
@@ -310,6 +314,7 @@ public:
             track.setBeforeSorted([this, index](const RtpPacket::Ptr &rtp) {
                 onBeforeRtpSorted(rtp, index);
             });
+            track.setClockDomain(&_clock_domain);
             ++index;
         }
     }
@@ -370,10 +375,19 @@ public:
         }
     }
 
+    // 트랙별 SR 시계 경고 이름: "<이름> track<번호>".
+    void setLogTag(const std::string &name) {
+        for (int i = 0; i < kCount; ++i) {
+            _track[i].setLogTag(name + " track" + std::to_string(i));
+        }
+    }
+
     void clear() {
         for (auto &track : _track) {
             track.clear();
         }
+        // 새 세션은 시계 영역도 새로 정한다.
+        _clock_domain = NtpClockDomain();
     }
 
     size_t getJitterSize(int index) const {
@@ -412,6 +426,7 @@ protected:
     virtual void onBeforeRtpSorted(const RtpPacket::Ptr &rtp, int index) {}
 
 private:
+    NtpClockDomain _clock_domain;
     RtpTrackImp _track[kCount];
 };
 

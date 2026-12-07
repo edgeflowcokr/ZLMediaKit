@@ -104,6 +104,12 @@ void RtspPlayer::play(const string &strUrl) {
         auto &direct = (*this)[Client::kRtpDirectStamp];
         RtpReceiver::setDirectStamp(!direct.empty() && direct.as<int>() != 0);
     }
+    {
+        // SR 시계 경고(Stamp.cpp NtpStamp)에 붙일 이름: 프록시가 넘긴 스트림 이름, 없으면 자격 증명·쿼리를 뺀 주소.
+        auto &stream = (*this)[kRtspDiagnosticStream];
+        RtpReceiver::setLogTag(stream.empty() ? "rtsp " + url._url.substr(0, url._url.find('?'))
+                                              : "stream=" + safeRtspDiagnosticStream(stream));
+    }
     DebugL << url._url << " " << (url._user.size() ? url._user : "null") << " " << (url._passwd.size() ? url._passwd : "null") << " " << _rtp_type;
 
     weak_ptr<RtspPlayer> weak_self = static_pointer_cast<RtspPlayer>(shared_from_this());

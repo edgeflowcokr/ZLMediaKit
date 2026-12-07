@@ -154,10 +154,15 @@ void RtpTrack::setNtpStamp(uint32_t rtp_stamp, uint64_t ntp_stamp_ms, bool conti
         // 직접 모드는 SR 이 기준을 바꾸지 못한다.
         return;
     }
+    if (continuous) {
+        // 라이브 연속 경로: (0,0) SR 로 NTP 를 끄면 다음 패킷부터 RTP 상대 시각으로 바뀌어 시각이 크게 튄다.
+        // 연속 시계가 0 값 SR 을 경고와 함께 무시한다(국표 등 NTP 끄기 호출은 비연속 경로라 그대로).
+        _ntp_stamp.setNtpStampContinuous(rtp_stamp, ntp_stamp_ms);
+        return;
+    }
     _disable_ntp = rtp_stamp == 0 && ntp_stamp_ms == 0;
     if (!_disable_ntp) {
-        if (continuous) _ntp_stamp.setNtpStampContinuous(rtp_stamp, ntp_stamp_ms);
-        else _ntp_stamp.setNtpStamp(rtp_stamp, ntp_stamp_ms);
+        _ntp_stamp.setNtpStamp(rtp_stamp, ntp_stamp_ms);
     }
 }
 

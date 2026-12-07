@@ -12,6 +12,7 @@
 #define ZLMEDIAKIT_STAMP_H
 
 #include <set>
+#include <string>
 #include <cstdint>
 #include "Util/TimeTicker.h"
 
@@ -180,7 +181,19 @@ private:
     size_t _count_sorter_max_size = 0;
     size_t _dts_restart_count = 0; // 생성기 수명 동안 재판정을 최대 8회로 제한한다.
     bool _dts_restart_limit_warned = false;
+    // 지금까지 본 최대 PTS(불연속 판정 전용). _last_max_pts 는 B프레임 판정이 끝나면 더 갱신되지 않는다.
+    uint64_t _max_pts_seen = 0;
+    // 3초 넘는 PTS 역행(시간축 불연속)으로 판정을 처음부터 다시 한 횟수. 초기화 뒤에도 남겨 경고를 줄인다.
+    size_t _discontinuity_count = 0;
     std::set<uint64_t> _pts_sorter;
+};
+
+// 한 출처(RTSP 세션)의 트랙들이 같은 시계 영역을 쓰게 하는 공유 상태(라이브 연속 경로).
+// shift_us = 패킷 시계 - 이 서버 시계(µs). 먼저 시각을 정한 트랙이 정하고 나머지 트랙이 따른다 —
+// 첫 SR 이 트랙마다 첫 패킷 앞·뒤로 엇갈려 와도 음성·영상이 서로 다른 영역(예: 카메라 NTP vs 이 서버 시계)에 고정되지 않게 한다.
+struct NtpClockDomain {
+    bool known = false;
+    int64_t shift_us = 0;
 };
 
 class NtpStamp {
@@ -189,12 +202,18 @@ public:
     // Established live RTSP clocks must not jump on coarse/inconsistent SRs.
     // The first anchor and the legacy/VOD entry point retain their semantics.
     void setNtpStampContinuous(uint32_t rtp_stamp, uint64_t ntp_stamp_ms);
-    void resetContinuousAnchor() { if (_continuous_anchor) *this = NtpStamp(); }
+    void resetContinuousAnchor();
     uint64_t getNtpStamp(uint32_t rtp_stamp, uint32_t sample_rate);
+    // 경고 로그에 붙일 출처 이름(스트림·트랙). 자격 증명이 든 URL 은 넣지 않는다.
+    void setLogTag(std::string tag) { _log_tag = std::move(tag); }
+    // 같은 출처 트랙끼리 공유할 시계 영역(소유자는 RtpMultiReceiver). nullptr 이면 트랙 단독.
+    void setClockDomain(NtpClockDomain *domain) { _domain = domain; }
 
 private:
     void update(uint32_t rtp_stamp, uint64_t ntp_stamp_us);
     uint64_t getNtpStampUS(uint32_t rtp_stamp, uint32_t sample_rate);
+    // 같은 출처의 시계 경고를 1분에 한 번으로 줄인다(그 사이 건수는 다음 경고에 붙는다).
+    bool allowClockWarning(uint32_t &suppressed);
 
 private:
     uint32_t _last_rtp_stamp = 0;
@@ -203,9 +222,18 @@ private:
     uint64_t _last_sr_ntp_ms = 0;
     uint32_t _last_sr_rtp_stamp = 0;
     bool _continuous_anchor = false;
+    // SR 전 첫 패킷부터 로컬 시계를 잠정 기준으로 시각을 내보내고 있다(아직 SR 기준 없음).
+    bool _provisional_clock = false;
+    // SR 의 NTP 를 패킷 시계 영역으로 옮기는 차(µs): 패킷 시계 = SR NTP - 이 값.
+    // 카메라 시계가 로컬과 크게 다르거나 도중에 재설정돼도 패킷 시계를 튀기지 않고 RTP 진행을 따르게 한다.
+    int64_t _sr_offset_us = 0;
     int64_t _pending_phase_us = 0;
     uint32_t _slew_remainder = 0;
     bool _phase_warning_emitted = false;
+    uint64_t _last_clock_warning_ms = 0;
+    uint32_t _suppressed_clock_warnings = 0;
+    std::string _log_tag;
+    NtpClockDomain *_domain = nullptr;
 };
 
 }//namespace mediakit

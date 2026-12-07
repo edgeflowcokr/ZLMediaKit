@@ -101,7 +101,10 @@ int main() {
     track.clear();track.setNtpStamp(1700000,200000,true);packet(1,1700000,2);
     expect(received_stamp==200000,"rtp_track_clear_reanchors_new_session");
     std::this_thread::sleep_for(std::chrono::milliseconds(3050));
-    packet(2,3100000,3);track.setNtpStamp(3100000,300000,true);packet(3,3102970,3);
-    expect(received_stamp==300033,"accepted_new_ssrc_gets_new_sender_report_anchor");
+    // 새 SSRC 의 첫 패킷은 SR 전이라 새 잠정(로컬) 시계로 나간다. 그 뒤 첫 SR 은 시계를 다시 잡지 않고 이어 받는다
+    // (다시 잡으면 카메라 NTP 가 로컬과 다를 때 프레임 시각이 튀어 dts 가 멈춘다 — test_ntp_sr_clock_stall).
+    packet(2,3100000,3);const auto fresh_stamp=received_stamp;
+    track.setNtpStamp(3100000,300000,true);packet(3,3102970,3);
+    expect(fresh_stamp>1000000000000ULL && received_stamp>=fresh_stamp+33 && received_stamp<=fresh_stamp+34,"accepted_new_ssrc_adopts_sender_report_without_jump");
     return failures?1:0;
 }

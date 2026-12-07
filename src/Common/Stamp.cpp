@@ -296,6 +296,24 @@ bool DtsGenerator::getDts(uint64_t pts, uint64_t &dts) {
 // 排序有一定的滞后性，那么需要加上排序导致的时间戳偏移量  [AUTO-TRANSLATED:5ada843a]
 // Sorting has a certain lag, so it is necessary to add the timestamp offset caused by sorting
 bool DtsGenerator::getDts_l(uint64_t pts, uint64_t &dts) {
+    if (_max_pts_seen > pts && _max_pts_seen - pts > MAX_DELTA_STAMP) {
+        // 3초 넘는 역행은 B프레임 재정렬(수백 ms 이내)이 아니라 시간축 불연속이다(출처 시계 재설정·SR 재기준 등).
+        // B프레임 재판정으로 받으면 PTS 가 직전 최대값을 넘을 때까지 dts 를 붙잡아 시각이 멈춘다
+        // (2026-12-07 .5 HITRON: 카메라 NTP 가 228일 뒤라 영원히 멈춤, 정렬 버퍼도 끝없이 커짐).
+        // 새 스트림처럼 판정을 처음부터 다시 한다 — 판정 전에는 dts=pts 라 멈추지 않는다.
+        // 재판정 상한(_dts_restart_count)도 새 시간축 기준으로 다시 센다(남기면 판정 전 dts 를 0 으로 붙잡는다).
+        const auto count = _discontinuity_count + 1;
+        if (count == 1 || count % 100 == 0) {
+            WarnL << "[stamp] PTS 시간축 불연속 — DTS 판정 초기화: pts=" << pts << ", 이전 최대 pts=" << _max_pts_seen
+                  << ", 역행=" << (_max_pts_seen - pts) << "ms, 누적 횟수=" << count << " (1회·100회마다 기록)";
+        }
+        *this = DtsGenerator();
+        _discontinuity_count = count;
+    }
+    if (pts > _max_pts_seen) {
+        _max_pts_seen = pts;
+    }
+
     if (_sorter_max_size == 1) {
         // 기존 판정은 최대 PTS 사이의 프레임 수를 두 번 관찰하므로 B1부터 받으면
         // 오름차순인 초반 B프레임만 보고 크기 1로 확정할 수 있다. 이후 역행을 재검사한다.
@@ -403,37 +421,141 @@ void NtpStamp::setNtpStamp(uint32_t rtp_stamp, uint64_t ntp_stamp_ms) {
     }
     update(rtp_stamp, ntp_stamp_ms * 1000);
     _continuous_anchor = false;
+    _provisional_clock = false;
+    _sr_offset_us = 0;
     _last_sr_ntp_ms = 0;
     _pending_phase_us = 0;
     _slew_remainder = 0;
     _phase_warning_emitted = false;
 }
 
+void NtpStamp::resetContinuousAnchor() {
+    // SR 없이 잠정 시계만 쓰던 출처도 새 출처는 새 기준에서 시작한다(옛 RTP 기준을 이어받지 않게).
+    if (!_continuous_anchor && !_provisional_clock) {
+        return;
+    }
+    // 출처가 같으니 로그 이름·경고 억제 상태·공유 시계 영역은 남긴다(재접속마다 같은 경고 반복 방지).
+    auto tag = std::move(_log_tag);
+    const auto last_warning_ms = _last_clock_warning_ms;
+    const auto suppressed = _suppressed_clock_warnings;
+    const auto domain = _domain;
+    *this = NtpStamp();
+    _log_tag = std::move(tag);
+    _last_clock_warning_ms = last_warning_ms;
+    _suppressed_clock_warnings = suppressed;
+    _domain = domain;
+}
+
+bool NtpStamp::allowClockWarning(uint32_t &suppressed) {
+    const auto now_ms = getCurrentMillisecond();
+    if (_last_clock_warning_ms && now_ms - _last_clock_warning_ms < 60 * 1000) {
+        ++_suppressed_clock_warnings;
+        return false;
+    }
+    _last_clock_warning_ms = now_ms;
+    suppressed = _suppressed_clock_warnings;
+    _suppressed_clock_warnings = 0;
+    return true;
+}
+
 void NtpStamp::setNtpStampContinuous(uint32_t rtp_stamp, uint64_t ntp_stamp_ms) {
-    if (!rtp_stamp || !ntp_stamp_ms || ntp_stamp_ms > uint64_t(INT64_MAX) / 1000) return;
-    if (!_continuous_anchor || !_sample_rate || !_last_ntp_stamp_us) {
+    const auto &tag = _log_tag.empty() ? std::string("(unnamed rtp)") : _log_tag;
+    uint32_t suppressed = 0;
+    if (!rtp_stamp || !ntp_stamp_ms || ntp_stamp_ms > uint64_t(INT64_MAX) / 1000) {
+        // 값이 0 이거나 범위를 넘는 SR 은 기준으로 쓸 수 없다. 패킷 시계는 그대로 이어 간다.
+        if (allowClockWarning(suppressed)) {
+            WarnL << "[ntp] " << tag << ": 쓸 수 없는 SR 무시(rtp=" << rtp_stamp << ", ntp_ms=" << ntp_stamp_ms << ")"
+                  << (suppressed ? ", 그간 억제한 경고 " + std::to_string(suppressed) + "건" : std::string());
+        }
+        return;
+    }
+    // SR 전에 이미 로컬 시계(잠정 기준)로 프레임 시각을 내보낸 출처의 첫 SR.
+    const bool adopt_provisional = !_continuous_anchor && _provisional_clock && _sample_rate && _last_ntp_stamp_us;
+    if (!adopt_provisional && (!_continuous_anchor || !_sample_rate || !_last_ntp_stamp_us)) {
+        // 아직 내보낸 시각이 없으면 SR 을 그대로 정확한 기준으로 삼는다(정상 카메라: SR 이 첫 패킷보다 먼저 온다).
         setNtpStamp(rtp_stamp, ntp_stamp_ms);
         _continuous_anchor = true;
         _last_sr_ntp_ms = ntp_stamp_ms;
         _last_sr_rtp_stamp = rtp_stamp;
+        if (_domain) {
+            const auto wall_us = int64_t(getCurrentMicrosecond(true));
+            if (!_domain->known) {
+                // 이 출처에서 처음 정해지는 시계 영역: 카메라 NTP 그대로(다른 트랙이 이 영역을 따른다).
+                _domain->known = true;
+                _domain->shift_us = int64_t(ntp_stamp_ms * 1000) - wall_us;
+            } else {
+                // 다른 트랙이 이미 다른 영역(예: SR 전 잠정 시계 = 이 서버 시계)으로 시각을 냈다. 그 영역과 3초 이상
+                // 다르면 이 트랙도 그 영역으로 옮겨 음성·영상이 서로 다른 시계에 고정되지 않게 한다.
+                const auto mismatch_us = int64_t(ntp_stamp_ms * 1000) - (wall_us + _domain->shift_us);
+                if (mismatch_us <= -MAX_DELTA_STAMP * 1000 || mismatch_us >= MAX_DELTA_STAMP * 1000) {
+                    _sr_offset_us = mismatch_us;
+                    update(rtp_stamp, uint64_t(int64_t(ntp_stamp_ms * 1000) - mismatch_us));
+                    if (allowClockWarning(suppressed)) {
+                        WarnL << "[ntp] " << tag << ": SR 시계가 같은 출처 다른 트랙의 시계 영역과 " << mismatch_us / 1000
+                              << "ms 다름(SR NTP=" << ntp_stamp_ms << "ms) — 그 영역으로 옮겨 기준을 잡음"
+                              << (suppressed ? ", 그간 억제한 경고 " + std::to_string(suppressed) + "건" : std::string());
+                    }
+                }
+            }
+        }
         return;
     }
-    // Delayed/duplicate SRs cannot move the established live clock backwards.
-    if (ntp_stamp_ms <= _last_sr_ntp_ms) return;
-    const auto report_ticks = static_cast<int32_t>(rtp_stamp - _last_sr_rtp_stamp);
-    if (report_ticks <= 0) return;
+    if (!adopt_provisional) {
+        // 늦게 온·중복·같은 RTP 순간의 SR 은 새 정보가 없다.
+        const auto report_ticks = static_cast<int32_t>(rtp_stamp - _last_sr_rtp_stamp);
+        if (report_ticks <= 0) return;
+        // RTP 는 앞섰는데 NTP 가 그대로이거나 뒤로 갔다: 출처 SR 시계가 멈췄거나 뒤로 재설정됐다.
+        // 이 SR 은 쓰지 않는다 — 패킷 시계는 RTP 진행을 그대로 따르므로 멈추거나 튀지 않는다.
+        if (ntp_stamp_ms <= _last_sr_ntp_ms) {
+            if (allowClockWarning(suppressed)) {
+                WarnL << "[ntp] " << tag << ": SR NTP 가 앞서지 않음(" << _last_sr_ntp_ms << " -> " << ntp_stamp_ms
+                      << "ms, RTP +" << report_ticks << "틱) — 출처 SR 시계 정지·역행, 이 SR 은 무시하고 RTP 진행을 따름"
+                      << (suppressed ? ", 그간 억제한 경고 " + std::to_string(suppressed) + "건" : std::string());
+            }
+            return;
+        }
+    }
     const auto delta_ticks = static_cast<int32_t>(rtp_stamp - _last_rtp_stamp);
     const auto delta_ms = int64_t(delta_ticks) * 1000 / _sample_rate;
     if (delta_ms <= -MAX_DELTA_STAMP || delta_ms >= MAX_DELTA_STAMP) return;
+
+    if (adopt_provisional) {
+        // 예전에는 여기서 시계를 SR 로 다시 잡았다. 카메라 NTP 가 로컬 시계와 다르면 프레임 시각이 그 차만큼 튀고,
+        // 뒤로 튀면 하류 DtsGenerator 가 B프레임으로 오인해 dts 를 붙잡아 시각이 멈췄다(2026-12-07 .5 HITRON, 228일 뒤).
+        // 이제 패킷 시계는 이어 가고, 카메라 시계와 로컬 시계의 차가 3초 이상이면 그 차를 영역 차로 둔다.
+        // 3초 미만이면 차를 두지 않고 아래에서 카메라 NTP 쪽으로 천천히 기울인다(음성·영상 위상도 그 기준으로 맞춰진다).
+        // 잠정 시계 = 이 서버 시계 + 공유 영역 차(다른 트랙이 먼저 정했으면 그 영역).
+        const auto shift_us = (_domain && _domain->known) ? _domain->shift_us : 0;
+        const auto domain_us = int64_t(ntp_stamp_ms * 1000) - (int64_t(getCurrentMicrosecond(true)) + shift_us);
+        _sr_offset_us = (domain_us > -MAX_DELTA_STAMP * 1000 && domain_us < MAX_DELTA_STAMP * 1000) ? 0 : domain_us;
+        if (_sr_offset_us && allowClockWarning(suppressed)) {
+            WarnL << "[ntp] " << tag << ": 출처 SR 시계가 이 서버 시계와 " << _sr_offset_us / 1000
+                  << "ms 다름(SR NTP=" << ntp_stamp_ms << "ms) — 시계를 SR 로 다시 잡지 않고 패킷 시계를 이어 감(RTP 진행 기준)"
+                  << (suppressed ? ", 그간 억제한 경고 " + std::to_string(suppressed) + "건" : std::string());
+        }
+        _continuous_anchor = true;
+        _provisional_clock = false;
+    }
 
     // Predict the report's RTP instant without advancing the live packet clock.
     auto prediction = *this;
     prediction._pending_phase_us = 0;
     const auto predicted_us = prediction.getNtpStampUS(rtp_stamp, _sample_rate);
-    const auto error_us = int64_t(ntp_stamp_ms * 1000) - int64_t(predicted_us);
-    if (!_phase_warning_emitted && (error_us > 100000 || error_us < -100000)) {
+    auto error_us = int64_t(ntp_stamp_ms * 1000) - _sr_offset_us - int64_t(predicted_us);
+    if (error_us <= -MAX_DELTA_STAMP * 1000 || error_us >= MAX_DELTA_STAMP * 1000) {
+        // SR 이 지금 패킷 시계와 3초 이상 어긋난다(카메라 시계 재설정, SR 의 NTP·RTP 쌍 불일치 등).
+        // 0.1% 로 기울여 쫓으면 사실상 끝나지 않고 그동안 시각이 실시간보다 빠르거나 느리게 흐르므로,
+        // 그 차를 영역 차로 흡수하고 패킷 시계는 RTP 진행을 그대로 따른다(멈추지도 튀지도 않음).
+        _sr_offset_us += error_us;
+        if (allowClockWarning(suppressed)) {
+            WarnL << "[ntp] " << tag << ": SR 이 패킷 시계와 " << error_us / 1000
+                  << "ms 어긋남 — SR 기준을 다시 잡고 패킷 시계는 RTP 진행을 따름"
+                  << (suppressed ? ", 그간 억제한 경고 " + std::to_string(suppressed) + "건" : std::string());
+        }
+        error_us = 0;
+    } else if (!_phase_warning_emitted && (error_us > 100000 || error_us < -100000)) {
         WarnL << "Live RTSP sender-report phase disagreement: " << error_us / 1000
-              << " ms; keep packet clock continuous and slew phase";
+              << " ms; keep packet clock continuous and slew phase (" << tag << ")";
         _phase_warning_emitted = true;
     }
     // Never rebase the live packet clock when an SR arrives. Pay down the
@@ -461,7 +583,19 @@ uint64_t NtpStamp::getNtpStampUS(uint32_t rtp_stamp, uint32_t sample_rate) {
     if (!_last_ntp_stamp_us) {
         // 尚未收到sender report rtcp包，那么赋值为本地系统时间戳吧  [AUTO-TRANSLATED:c9056069]
         // The sender report rtcp packet has not been received yet, so assign it to the local system timestamp
-        update(rtp_stamp, getCurrentMicrosecond(true));
+        // 같은 출처의 다른 트랙이 시계 영역을 이미 정했으면 그 영역에서 시작한다(음성·영상 기준 일치).
+        auto now_us = int64_t(getCurrentMicrosecond(true));
+        if (_domain) {
+            if (_domain->known) {
+                now_us += _domain->shift_us;
+            } else {
+                _domain->known = true;
+                _domain->shift_us = 0;
+            }
+        }
+        update(rtp_stamp, uint64_t(now_us));
+        // 라이브 첫 SR 이 이 잠정 시계를 다시 잡지 않고 이어 가도록 표시한다(setNtpStampContinuous).
+        _provisional_clock = true;
     }
 
     // rtp时间戳正增长  [AUTO-TRANSLATED:4d3c87d1]
