@@ -1289,10 +1289,9 @@ void WebRtcTransportImp::onRtcp(const char *buf, size_t len) {
                 if (fmt == PSFBType::RTCP_PSFB_PLI || fmt == PSFBType::RTCP_PSFB_FIR) {
                     RtcpFB *fb = (RtcpFB *)rtcp;
                     auto it = _ssrc_to_track.find(fb->ssrc_media);
-                    // FIR 은 헤더의 media ssrc 가 0 이고 대상 ssrc 가 FCI 에 있다(RFC 5104) — 재생 세션의 영상은 하나뿐이라 영상 요청으로 본다.
-                    bool video = it != _ssrc_to_track.end() ? (it->second->media && it->second->media->type == TrackVideo)
-                                                            : fmt == PSFBType::RTCP_PSFB_FIR;
-                    if (video) {
+                    bool found = it != _ssrc_to_track.end() && it->second->media;
+                    // FIR 은 헤더 media ssrc 가 0(대상은 FCI)이라 ssrc 로 찾지 않고 영상으로 본다(isVideoKeyFrameRequest).
+                    if (isVideoKeyFrameRequest(fmt, found, found ? it->second->media->type : TrackInvalid)) {
                         onRecvKeyFrameRequest(fmt);
                     }
                 }

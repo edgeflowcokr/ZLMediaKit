@@ -158,11 +158,13 @@ private:
     // EdgeFlow: 교체 뒤 새 소스의 RTP seq·timestamp 를 이전 스트림에 이어 붙인다(필요할 때만 복사본을 만든다)
     RtpPacket::Ptr rewriteForContinuity(const RtpPacket::Ptr &rtp);
     // EdgeFlow: 한 묶음(보통 한 프레임)의 RTP 를 보낸다. 페이싱 대상이면 시청자별·서버 전체 속도 상한에 맞춰 시간차를 둔다.
-    void sendBatch(std::vector<RtpPacket::Ptr> &&out);
+    //   force_pace: PLI 재전송 묶음 — 접미사와 무관하게 시청자별 속도(paceViewerMbps)로 페이싱한다.
+    //   앞서 시간차로 예약한 묶음이 남아 있으면 어떤 묶음이든 그 뒤에 줄 세운다(_pace_queue, seq 순서 유지).
+    void sendBatch(std::vector<RtpPacket::Ptr> &&out, bool force_pace = false);
     // EdgeFlow: 브라우저 PLI/FIR 응답 — 이 시청자에게만 마지막 IDR 부터 GOP 캐시(영상)를 seq·timestamp 를 이어 다시 보낸다.
     void onRecvKeyFrameRequest(PSFBType fmt) override;
-    // EdgeFlow: GOP 캐시 재전송 본체. 실제로 보냈으면 true.
-    bool resendGopCache();
+    // EdgeFlow: GOP 캐시 재전송 본체(측정 → 크기 상한 판단 → 송출). gop_ms·gop_bytes 는 측정한 캐시 길이·크기.
+    GopResendDecision resendGopCache(uint64_t &gop_ms, uint64_t &gop_bytes);
 
 private:
     // 媒体相关元数据  [AUTO-TRANSLATED:f4cf8045]
@@ -190,10 +192,10 @@ private:
     RtpContinuity _cont[2];
     // EdgeFlow: 브라우저 키프레임 요청(PLI/FIR) 응답 간격 제한·집계(세션 종료 때 한 줄 요약)
     KeyFrameRequestGate _kf_gate;
-    // EdgeFlow: GOP 캐시 재전송 중 — 독자 콜백이 음성을 건너뛰고, 캐시 첫 묶음이 키프레임이 아니면 아무것도 보내지 않는다
-    bool _gop_resend { false };
-    bool _gop_resend_first { false };
-    bool _gop_resend_valid { false };
+    // EdgeFlow: GOP 캐시 재전송 패스(측정·송출) — 독자 콜백이 이 패스 중이면 음성을 건너뛰고, 첫 묶음이 키프레임이 아니면 아무것도 하지 않는다
+    GopResendPass _gop_pass;
+    // EdgeFlow: 시간차로 예약한 송출 묶음(순서 보장 대기열)
+    PacedSendQueue _pace_queue;
     // 교체 시 코덱 일치 검사용 — 현재 소스의 트랙 타입별 코덱 이름(협상된 코덱과 같다)
     std::string _codec_by_type[2];
     uint32_t _switch_count { 0 };

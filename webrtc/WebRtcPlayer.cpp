@@ -40,7 +40,12 @@ const string kBalancePoller = RTC_FIELD "balancePoller";
 //   withsys 2026-12: 카메라↔서버 구간 흔들림으로 원본에 0.6~1.1초 공백 → 브라우저가 늦은 프레임을 버리고 다음 자연 IDR 까지 멈췄다.
 const string kPliResend = RTC_FIELD "pliResend";
 // 한 세션에서 PLI 응답(또는 재생 시작·교체 때 GOP 캐시 송출) 뒤 이 시간(ms) 안에 온 요청은 무시하고 센다(재전송 대역 상한).
+//   하한 200ms(0 이하 포함). 실제 간격 = max(이 값, 직전 재전송 GOP 길이, 연속 응답 백오프 2배씩 최대 8초 — 10초 조용하면 되돌림).
 const string kPliMinIntervalMs = RTC_FIELD "pliMinIntervalMs";
+// 재전송할 GOP 캐시(영상) 크기 상한(KB). 넘으면 보내지 않고 센다(0 이하면 상한 없음).
+//   2048KB = 8Mbps 원본의 2초 GOP. 재전송은 paceViewerMbps(40)로 페이싱하므로 상한이면 약 0.42초에 나가고, 페이싱 지연 상한
+//   paceMaxDelayMs(600ms, 40Mbps 로 약 3MB) 안에 들어 꼬리가 한꺼번에 몰리지 않는다. 그보다 큰 GOP 는 자연 IDR 을 기다린다.
+const string kPliResendMaxKB = RTC_FIELD "pliResendMaxKB";
 static onceToken token([]() {
     mINI::Instance()[kBfilter] = 0;
     mINI::Instance()[kPaceViewerMbps] = 40;
@@ -53,6 +58,7 @@ static onceToken token([]() {
     mINI::Instance()[kBalancePoller] = 1;
     mINI::Instance()[kPliResend] = 1;
     mINI::Instance()[kPliMinIntervalMs] = 1000;
+    mINI::Instance()[kPliResendMaxKB] = 2048;
 });
 } // namespace Rtc
 
@@ -285,16 +291,13 @@ void WebRtcPlayer::attachReader(const RtspMediaSource::Ptr &playSrc) {
             if (!strong_self) {
                 return;
             }
-            const bool resend = strong_self->_gop_resend;
-            if (resend) {
-                // PLI 응답 재전송(flushGop 동기 호출): 캐시 첫 묶음이 키프레임이어야 디코더가 회복한다 — 아니면 전부 건너뛴다.
-                if (strong_self->_gop_resend_first) {
-                    strong_self->_gop_resend_first = false;
-                    strong_self->_gop_resend_valid = is_key;
-                }
-                if (!strong_self->_gop_resend_valid) {
-                    return;
-                }
+            auto &pass = strong_self->_gop_pass;
+            if (pass.active()) {
+                // PLI 응답 재전송 패스(resendGopCache 의 flushGop 동기 호출): 측정 또는 영상만 재작성·강제 페이싱 송출.
+                std::vector<RtpPacket::Ptr> out;
+                pass.onCacheItem(*pkt, is_key, strong_self->_cont[TrackVideo], out);
+                strong_self->sendBatch(std::move(out), true);
+                return;
             }
 
             if (strong_self->_send_config_frames_once && !pkt->empty()) {
@@ -306,9 +309,6 @@ void WebRtcPlayer::attachReader(const RtspMediaSource::Ptr &playSrc) {
             std::vector<RtpPacket::Ptr> out;
             out.reserve(pkt->size());
             pkt->for_each([&](const RtpPacket::Ptr &rtp) {
-                if (resend && rtp->type != TrackVideo) {
-                    return; // 재전송은 영상만(음성은 디코드 의존이 없고 다시 보내면 소리가 겹친다)
-                }
                 if (strong_self->_bfliter_flag && TrackVideo == rtp->type && strong_self->_is_h264) {
                     auto rtp_filter = strong_self->_bfilter->processPacket(rtp);
                     if (rtp_filter) {
@@ -321,7 +321,7 @@ void WebRtcPlayer::attachReader(const RtspMediaSource::Ptr &playSrc) {
             strong_self->sendBatch(std::move(out));
         });
         // 독자를 붙이며 GOP 캐시를 이미 보냈다 — 직후 브라우저 PLI 에 같은 GOP 를 다시 보내지 않게 간격 기준으로 삼는다.
-        _kf_gate.markSent(getCurrentMillisecond(), false);
+        _kf_gate.markAttached(getCurrentMillisecond());
         _reader->setDetachCB([weak_self]() {
             auto strong_self = weak_self.lock();
             if (!strong_self) {
@@ -349,63 +349,79 @@ void WebRtcPlayer::attachReader(const RtspMediaSource::Ptr &playSrc) {
     }
 }
 
-void WebRtcPlayer::sendBatch(std::vector<RtpPacket::Ptr> &&out) {
+void WebRtcPlayer::sendBatch(std::vector<RtpPacket::Ptr> &&out, bool force_pace) {
     if (out.empty()) {
         return;
     }
     const uint64_t now = steadyNowUs();
     GET_CONFIG(uint32_t, min_packets, Rtc::kPaceMinPackets);
+    GET_CONFIG(float, viewer_mbps, Rtc::kPaceViewerMbps);
+    GET_CONFIG(float, total_mbps, Rtc::kPaceTotalMbps);
+    GET_CONFIG(uint32_t, max_delay_ms, Rtc::kPaceMaxDelayMs);
+    // 페이싱 대상: 접미사 대상 스트림(_pace_enabled), 또는 PLI 재전송 묶음(force_pace — 접미사와 무관, 시청자별 속도 paceViewerMbps 재사용).
+    const bool pace = _pace_enabled || (force_pace && viewer_mbps > 0);
+    // 앞서 시간차로 예약한 묶음이 아직 남아 있으면 이 묶음(라이브 포함)도 즉시 보내지 않고 그 뒤에 줄 세운다(seq 순서 유지).
+    const bool queued = !_pace_queue.empty();
     // 큰 묶음(키프레임)이거나, 앞서 페이싱한 패킷이 아직 나가는 중이면(순서 유지) 페이싱한다.
-    if (!_pace_enabled || (out.size() < min_packets && _pace_next_us <= now)) {
+    if (!queued && (!pace || (out.size() < min_packets && _pace_next_us <= now))) {
         for (size_t i = 0; i < out.size(); ++i) {
             onSendRtp(out[i], i + 1 == out.size());
         }
         return;
     }
-    GET_CONFIG(float, viewer_mbps, Rtc::kPaceViewerMbps);
-    GET_CONFIG(float, total_mbps, Rtc::kPaceTotalMbps);
-    GET_CONFIG(uint32_t, max_delay_ms, Rtc::kPaceMaxDelayMs);
     const uint64_t max_delay_us = (uint64_t)max_delay_ms * 1000;
 
     // 패킷별 송신 시각을 정한다(시청자별·서버 전체 시각표 중 늦은 쪽). 1 Mbit/s = 1 bit/µs.
-    std::vector<uint64_t> delay_ms(out.size());
-    {
+    std::vector<uint64_t> at_us(out.size());
+    if (pace) {
         std::lock_guard<std::mutex> lck(g_pace_mtx);
         auto viewer_next = (std::max)(_pace_next_us, now);
         for (size_t i = 0; i < out.size(); ++i) {
             const double bits = (double)out[i]->size() * 8.0;
-            // 서버 전체: 누수 버킷(속도 상한만큼 시각표가 전진, 시청자별 시각표와 독립). 밀린 양은 max_delay 로 제한한다.
-            auto global_at = (std::max)(g_pace_next_us, now);
-            g_pace_next_us = (std::min)(global_at + (uint64_t)(bits / total_mbps), now + max_delay_us);
+            auto global_at = now;
+            if (total_mbps > 0) {
+                // 서버 전체: 누수 버킷(속도 상한만큼 시각표가 전진, 시청자별 시각표와 독립). 밀린 양은 max_delay 로 제한한다.
+                global_at = (std::max)(g_pace_next_us, now);
+                g_pace_next_us = (std::min)(global_at + (uint64_t)(bits / total_mbps), now + max_delay_us);
+            }
             auto at = (std::max)(viewer_next, global_at);
             if (at - now > max_delay_us) {
                 at = now + max_delay_us;
             }
             viewer_next = at + (uint64_t)(bits / viewer_mbps);
-            delay_ms[i] = (at - now) / 1000;
+            at_us[i] = at;
         }
         _pace_next_us = viewer_next;
+    } else {
+        // 페이싱 대상이 아닌 라이브인데 재전송 묶음이 아직 나가는 중 — 속도 제한 없이 대기열 끝에 붙인다.
+        std::fill(at_us.begin(), at_us.end(), (std::max)(now, _pace_queue.lastDue()));
     }
 
-    // 같은 지연(ms)의 패킷을 한 작업으로 묶는다(시각이 단조 증가하므로 순서가 유지된다).
+    // 같은 지연(ms, 올림)의 패킷을 한 묶음으로 대기열에 넣는다. 예약 작업은 「자기 예정 시각 이하의 앞 묶음」을 순서대로 꺼내
+    // 보내므로, 작업이 늦게·뒤바뀌어 불려도 패킷 순서가 유지된다(PacedSendQueue).
     weak_ptr<WebRtcPlayer> weak_self = static_pointer_cast<WebRtcPlayer>(shared_from_this());
+    auto delayOf = [now](uint64_t at) { return at > now ? (at - now + 999) / 1000 : (uint64_t)0; };
     size_t begin = 0;
     while (begin < out.size()) {
+        const uint64_t delay = delayOf(at_us[begin]);
         size_t end = begin + 1;
-        while (end < out.size() && delay_ms[end] == delay_ms[begin]) {
+        while (end < out.size() && delayOf(at_us[end]) == delay) {
             ++end;
         }
-        auto group = std::make_shared<std::vector<RtpPacket::Ptr>>(std::make_move_iterator(out.begin() + begin), std::make_move_iterator(out.begin() + end));
-        if (delay_ms[begin] == 0) {
-            for (size_t i = 0; i < group->size(); ++i) {
-                onSendRtp((*group)[i], i + 1 == group->size());
+        std::vector<RtpPacket::Ptr> group(std::make_move_iterator(out.begin() + begin), std::make_move_iterator(out.begin() + end));
+        if (delay == 0 && _pace_queue.empty()) {
+            for (size_t i = 0; i < group.size(); ++i) {
+                onSendRtp(group[i], i + 1 == group.size());
             }
         } else {
-            getPoller()->doDelayTask(delay_ms[begin], [weak_self, group]() {
+            const uint64_t due = _pace_queue.push(now + delay * 1000, std::move(group));
+            getPoller()->doDelayTask(delayOf(due), [weak_self, due]() {
                 if (auto self = weak_self.lock()) {
-                    for (size_t i = 0; i < group->size(); ++i) {
-                        self->onSendRtp((*group)[i], i + 1 == group->size());
-                    }
+                    self->_pace_queue.drain(due, [&](std::vector<RtpPacket::Ptr> &packets) {
+                        for (size_t i = 0; i < packets.size(); ++i) {
+                            self->onSendRtp(packets[i], i + 1 == packets.size());
+                        }
+                    });
                 }
                 return (uint64_t)0;
             });
@@ -475,7 +491,7 @@ RtpPacket::Ptr WebRtcPlayer::rewriteForContinuity(const RtpPacket::Ptr &rtp) {
 
 void WebRtcPlayer::onRecvKeyFrameRequest(PSFBType fmt) {
     GET_CONFIG(bool, enable, Rtc::kPliResend);
-    GET_CONFIG(uint32_t, min_interval_ms, Rtc::kPliMinIntervalMs);
+    GET_CONFIG(int, min_interval_ms, Rtc::kPliMinIntervalMs);
     const auto now = getCurrentMillisecond();
     if (!enable) {
         ++_kf_gate.received;
@@ -483,36 +499,57 @@ void WebRtcPlayer::onRecvKeyFrameRequest(PSFBType fmt) {
         return;
     }
     if (!_kf_gate.onRequest(now, min_interval_ms)) {
-        return; // 최소 간격 안 — 세션 종료 요약에만 센다(요청마다 로그를 남기지 않는다)
+        return; // 필요한 간격 안 — 세션 종료 요약에만 센다(요청마다 로그를 남기지 않는다)
     }
-    if (resendGopCache()) {
-        _kf_gate.markSent(now, true);
-        DebugL << "whep " << (fmt == PSFBType::RTCP_PSFB_FIR ? "FIR" : "PLI") << " 응답: GOP 캐시 재전송(" << _media_info.shortUrl()
-               << ") 누적 응답 " << _kf_gate.answered << "·재전송 패킷 " << _cont[TrackVideo].resentPackets();
-    } else {
+    uint64_t gop_ms = 0, gop_bytes = 0;
+    switch (resendGopCache(gop_ms, gop_bytes)) {
+    case GopResendDecision::kSend:
+        _kf_gate.markAnswered(now, min_interval_ms, gop_ms);
+        DebugL << "whep " << (fmt == PSFBType::RTCP_PSFB_FIR ? "FIR" : "PLI") << " 응답: GOP 캐시 재전송(" << _media_info.shortUrl() << ") "
+               << gop_bytes / 1024 << "KB·" << gop_ms << "ms, 다음 간격 " << _kf_gate.requiredInterval(min_interval_ms) << "ms, 누적 응답 "
+               << _kf_gate.answered;
+        break;
+    case GopResendDecision::kOversize:
+        ++_kf_gate.oversize;
+        break;
+    default:
         ++_kf_gate.skipped;
+        break;
     }
 }
 
-bool WebRtcPlayer::resendGopCache() {
+GopResendDecision WebRtcPlayer::resendGopCache(uint64_t &gop_ms, uint64_t &gop_bytes) {
     if (!_reader || !canSendRtp()) {
-        return false;
-    }
-    auto &st = _cont[TrackVideo];
-    if (!st.beginResend()) {
-        return false; // 아직 보낸 영상이 없거나 교체 직후(새 소스 첫 패킷 전) — 이을 기준이 없다
+        return GopResendDecision::kNoCache;
     }
     if (_bfliter_flag) {
-        // B프레임 필터는 timestamp 역행을 버리므로 캐시(과거 시각)를 통과시키도록 새로 시작한다(교체 때와 같음)
-        _bfilter = std::make_shared<H264BFrameFilter>();
+        // B프레임 필터(rtc.bfilter=1)는 재전송하지 않는다: H264BFrameFilter::processPacket 이 공유 링 패킷의 seq 를 제자리에서
+        // 고치는 기존 결함이 있어, 캐시를 필터에 다시 통과시키면 다른 시청자가 받을 공유 캐시의 seq 를 더 어지럽힌다.
+        return GopResendDecision::kNoCache;
     }
-    _gop_resend = true;
-    _gop_resend_first = true;
-    _gop_resend_valid = false;
-    // 이 독자의 링 저장소(같은 poller 의 분배기 사본) = 이 시청자가 받은 것과 같은 상태. 동기 호출이라 라이브 패킷과 섞이지 않는다.
+    if (!_cont[TrackVideo].hasLast()) {
+        return GopResendDecision::kNoCache; // 아직 보낸 영상이 없다 — 이을 기준이 없다
+    }
+    // 1) 측정: 이 독자의 링 저장소(같은 poller 의 분배기 사본 = 이 시청자가 받은 것과 같은 상태)를 동기로 훑어 크기·길이를 잰다.
+    _gop_pass.begin(GopResendPass::kMeasure);
     _reader->flushGop();
-    _gop_resend = false;
-    return st.endResend();
+    _gop_pass.end();
+    GET_CONFIG(int, max_kb, Rtc::kPliResendMaxKB);
+    auto decision = decideGopResend(_gop_pass, max_kb);
+    gop_ms = _gop_pass.durationMs();
+    gop_bytes = _gop_pass.bytes;
+    if (decision != GopResendDecision::kSend) {
+        return decision;
+    }
+    // 2) 송출: 같은 캐시를 영상만 seq·timestamp 를 이어 재작성하고 강제 페이싱으로 보낸다. 동기 호출이라 라이브 패킷과 섞이지 않는다.
+    auto &st = _cont[TrackVideo];
+    if (!st.beginResend()) {
+        return GopResendDecision::kNoCache; // 교체 직후(새 소스 첫 패킷 전)
+    }
+    _gop_pass.begin(GopResendPass::kSend);
+    _reader->flushGop();
+    _gop_pass.end();
+    return st.endResend() ? GopResendDecision::kSend : GopResendDecision::kNoCache;
 }
 
 void WebRtcPlayer::onDestory() {
@@ -524,7 +561,8 @@ void WebRtcPlayer::onDestory() {
     if (_kf_gate.received) {
         // EdgeFlow: 키프레임 요청 응답 세션 요약 한 줄(요청마다 남기지 않는다)
         InfoL << "whep 키프레임 요청 요약(" << _media_info.shortUrl() << "): 수신 " << _kf_gate.received << "·응답 " << _kf_gate.answered
-              << "·간격 안 무시 " << _kf_gate.throttled << "·보낼 것 없음 " << _kf_gate.skipped << "·재전송 패킷 "
+              << "·간격 안 무시 " << _kf_gate.throttled << "·보낼 것 없음 " << _kf_gate.skipped << "·크기 상한 초과 " << _kf_gate.oversize
+              << "·재전송 패킷 "
               << _cont[TrackVideo].resentPackets() << "·시청 " << duration << "초";
     }
     if (_reader && getSession()) {
