@@ -1283,6 +1283,19 @@ void WebRtcTransportImp::onRtcp(const char *buf, size_t len) {
         case RtcpType::RTCP_PSFB:
         case RtcpType::RTCP_RTPFB: {
             if ((RtcpType)rtcp->pt == RtcpType::RTCP_PSFB) {
+                // EdgeFlow: 영상 키프레임 요청(PLI·FIR)을 세션에 알린다(WebRtcPlayer 가 GOP 캐시 재전송으로 응답, 나머지 PSFB 는 무시).
+                //   예전엔 PSFB 를 통째로 무시해 브라우저 디코드가 한 번 흔들리면 다음 자연 IDR 까지 화면이 멈췄다.
+                auto fmt = (PSFBType)rtcp->report_count;
+                if (fmt == PSFBType::RTCP_PSFB_PLI || fmt == PSFBType::RTCP_PSFB_FIR) {
+                    RtcpFB *fb = (RtcpFB *)rtcp;
+                    auto it = _ssrc_to_track.find(fb->ssrc_media);
+                    // FIR 은 헤더의 media ssrc 가 0 이고 대상 ssrc 가 FCI 에 있다(RFC 5104) — 재생 세션의 영상은 하나뿐이라 영상 요청으로 본다.
+                    bool video = it != _ssrc_to_track.end() ? (it->second->media && it->second->media->type == TrackVideo)
+                                                            : fmt == PSFBType::RTCP_PSFB_FIR;
+                    if (video) {
+                        onRecvKeyFrameRequest(fmt);
+                    }
+                }
                 break;
             }
             // RTPFB

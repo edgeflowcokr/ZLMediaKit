@@ -351,6 +351,8 @@ protected:
     void onDestory() override;
     void onShutdown(const toolkit::SockException &ex) override;
     virtual void onRecvRtp(MediaTrack &track, const std::string &rid, RtpPacket::Ptr rtp) {}
+    // EdgeFlow: 상대가 영상 키프레임을 요청했다(RTCP PSFB PLI/FIR). 기본은 무시, 재생 세션(WebRtcPlayer)이 GOP 캐시 재전송으로 응답한다.
+    virtual void onRecvKeyFrameRequest(PSFBType fmt) {}
     void updateTicker();
     float getLossRate(TrackType type);
     void onRtcpBye() override;
