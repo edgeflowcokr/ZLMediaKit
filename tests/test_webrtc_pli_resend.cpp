@@ -6,8 +6,10 @@
 // 버리지 않도록 seq 는 이어 가고 timestamp 는 마지막 송출 바로 뒤로 붙인다(WebRtcPlayerContinuity.h).
 //
 // 이 시험은 WebRtcPlayer 가 쓰는 같은 코드(RtpContinuity·KeyFrameRequestGate)와 ZLToolKit 링 독자의 flushGop 을 직접 부른다.
+#include <chrono>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <vector>
 #include "Util/RingBuffer.h"
 #include "Util/List.h"
@@ -289,19 +291,83 @@ void testGate() {
     KeyFrameRequestGate g;
     // 기준 없음(독자 붙이기 전): 첫 요청 허용
     bool first = g.onRequest(0, 1000);
-    g.markSent(0, false); // 재생 시작 GOP 송출
+    g.markAttached(0); // 재생 시작 GOP 송출
     bool r500 = g.onRequest(500, 1000);
     bool r999 = g.onRequest(999, 1000);
     bool r1000 = g.onRequest(1000, 1000);
-    g.markSent(1000, true);
-    bool r1500 = g.onRequest(1500, 1000);
-    bool r2100 = g.onRequest(2100, 1000);
-    g.markSent(2100, true);
-    expect(first && !r500 && !r999 && r1000 && !r1500 && r2100, "gate_min_interval");
-    expect(g.received == 6 && g.answered == 2 && g.throttled == 3, "gate_counts");
+    g.markAnswered(1000, 1000, 500); // 첫 응답: 백오프 = 기본 1000
+    bool r1999 = g.onRequest(1999, 1000);
+    bool r2000 = g.onRequest(2000, 1000);
+    expect(first && !r500 && !r999 && r1000 && !r1999 && r2000, "gate_min_interval");
+    expect(g.received == 6 && g.answered == 1 && g.throttled == 3, "gate_counts");
+
+    // 하한: 0·음수·너무 작은 값은 200ms
     KeyFrameRequestGate z;
-    z.markSent(0, true);
-    expect(z.onRequest(0, 0), "gate_zero_interval_allows_all");
+    z.markAttached(0);
+    expect(!z.onRequest(199, 0) && z.onRequest(200, 0) && !z.onRequest(150, -5) && KeyFrameRequestGate::baseInterval(50) == 200,
+           "gate_interval_floor_200ms");
+}
+
+// 실제 간격 = max(기본, 직전 GOP 길이, 연속 응답 백오프). 연속 응답이면 2배씩(상한 8초), 10초 조용하면 되돌림.
+void testGateBackoff() {
+    KeyFrameRequestGate g;
+    uint64_t t = 0;
+    g.markAnswered(t, 1000, 300);
+    bool i1 = g.requiredInterval(1000) == 1000;
+    t += 1000;
+    g.markAnswered(t, 1000, 300);
+    bool i2 = g.requiredInterval(1000) == 2000;
+    t += 2000;
+    g.markAnswered(t, 1000, 300);
+    bool i3 = g.requiredInterval(1000) == 4000;
+    t += 4000;
+    g.markAnswered(t, 1000, 300);
+    bool i4 = g.requiredInterval(1000) == 8000;
+    t += 8000;
+    g.markAnswered(t, 1000, 300);
+    bool i5 = g.requiredInterval(1000) == 8000; // 상한
+    expect(i1 && i2 && i3 && i4 && i5, "gate_backoff_doubles_to_8s_cap");
+    expect(!g.onRequest(t + 7999, 1000) && g.onRequest(t + 8000, 1000), "gate_backoff_enforced");
+    t += 10000; // 10초 조용함
+    g.markAnswered(t, 1000, 300);
+    expect(g.requiredInterval(1000) == 1000, "gate_backoff_resets_after_quiet_10s");
+
+    KeyFrameRequestGate gop;
+    gop.markAnswered(0, 1000, 2500); // 직전 재전송 GOP 2.5초
+    expect(gop.requiredInterval(1000) == 2500 && !gop.onRequest(2499, 1000) && gop.onRequest(2500, 1000),
+           "gate_interval_at_least_gop_length");
+    KeyFrameRequestGate big;
+    big.markAnswered(0, 1000, 60000);
+    expect(big.requiredInterval(1000) == KeyFrameRequestGate::kMaxBackoffMs, "gate_gop_interval_capped_8s");
+}
+
+void testFirDecision() {
+    expect(isVideoKeyFrameRequest(PSFBType::RTCP_PSFB_FIR, false, TrackInvalid)
+               && isVideoKeyFrameRequest(PSFBType::RTCP_PSFB_FIR, true, TrackAudio),
+           "fir_is_video_even_if_ssrc0_maps_to_audio");
+    expect(isVideoKeyFrameRequest(PSFBType::RTCP_PSFB_PLI, true, TrackVideo)
+               && !isVideoKeyFrameRequest(PSFBType::RTCP_PSFB_PLI, true, TrackAudio)
+               && !isVideoKeyFrameRequest(PSFBType::RTCP_PSFB_PLI, false, TrackInvalid)
+               && !isVideoKeyFrameRequest(PSFBType::RTCP_PSFB_REMB, true, TrackVideo),
+           "pli_by_media_ssrc_track");
+}
+
+// B프레임 원본: 재전송 뒤 첫 라이브가 재전송 직전 송출보다 앞(표시 순서 역행)이면 오프셋을 올리지 않는다(누적 밀림 방지).
+void testFloorIgnoresBFrameRegression() {
+    RtpContinuity st;
+    Source src(1, 90000);
+    std::vector<std::vector<RtpPacket::Ptr>> gop {src.frame(2), src.frame(1)}; // 90000, 93000
+    Sent live;
+    sendAll(st, gop, live);
+    st.beginResend();
+    Sent r;
+    sendAll(st, gop, r);
+    st.endResend();
+    // 다음 라이브가 B프레임(pts 91500 < 직전 송출 93000)
+    auto b = st.rewrite(makeRtp(TrackVideo, src.seq++, 91500, src.ntp));
+    auto p = st.rewrite(makeRtp(TrackVideo, src.seq++, 99000, src.ntp + 66));
+    expect(b->getStamp() == 91500 && p->getStamp() == 99000 && b->getSeq() == (uint16_t)(r.seq.back() + 1),
+           "floor_leaves_bframe_regression_unshifted");
 }
 
 // 링 독자의 flushGop 이 마지막 IDR 부터만 다시 내보내는가(RtspMediaSource 링: 최대 GOP 1개, 키 표시 = 묶음이 키프레임으로 시작).
@@ -344,6 +410,182 @@ void testRingFlushFromLastKey() {
     expect(keys2.size() == 1 && !keys2[0], "ring_cache_without_idr_detected");
 }
 
+// 통합 경로: 링 독자(flushGop) → GopResendPass(측정·송출) → RtpContinuity. WebRtcPlayer 독자 콜백과 같은 호출.
+//   콜백: pass.active() 면 pass.onCacheItem(*pkt, is_key, _cont[TrackVideo], out) 후 sendBatch(out, true).
+struct PlayerSim {
+    std::shared_ptr<_RingStorage<RtpList>> storage = std::make_shared<_RingStorage<RtpList>>(512, 1);
+    std::unique_ptr<_RingReader<RtpList>> reader;
+    GopResendPass pass;
+    RtpContinuity video, audio;
+    std::vector<RtpPacket::Ptr> sent; // 송출된 패킷(라이브·재전송 순서대로)
+
+    void attach() {
+        reader.reset(new _RingReader<RtpList>(storage));
+        reader->setReadCB2([this](const RtpList &pkt, bool is_key) { onRead(pkt, is_key); });
+    }
+    void onRead(const RtpList &pkt, bool is_key) {
+        if (pass.active()) {
+            std::vector<RtpPacket::Ptr> out;
+            pass.onCacheItem(*pkt, is_key, video, out);
+            sent.insert(sent.end(), out.begin(), out.end());
+            return;
+        }
+        pkt->for_each([&](const RtpPacket::Ptr &rtp) { sent.push_back((rtp->type == TrackVideo ? video : audio).rewrite(rtp)); });
+    }
+    // 라이브 묶음 기록(분배기처럼: 독자에게 먼저 넘기고 저장소에 쓴다)
+    void write(const std::vector<RtpPacket::Ptr> &v, bool is_key) {
+        auto l = listOf(v);
+        if (reader) {
+            onRead(l, is_key);
+        }
+        storage->write(l, is_key);
+    }
+    // WebRtcPlayer::resendGopCache 와 같은 순서: 측정 → 판단 → 송출
+    GopResendDecision resend(int64_t max_kb) {
+        pass.begin(GopResendPass::kMeasure);
+        reader->flushGop();
+        pass.end();
+        auto d = decideGopResend(pass, max_kb);
+        if (d != GopResendDecision::kSend || !video.beginResend()) {
+            return d;
+        }
+        pass.begin(GopResendPass::kSend);
+        reader->flushGop();
+        pass.end();
+        video.endResend();
+        return d;
+    }
+};
+
+std::vector<RtpPacket::Ptr> withAudio(std::vector<RtpPacket::Ptr> v, uint16_t aseq, uint32_t astamp) {
+    v.push_back(makeRtp(TrackAudio, aseq, astamp, 1000000));
+    return v;
+}
+
+void testIntegrationResend() {
+    PlayerSim p;
+    Source src(1000, 180000);
+    p.write(withAudio(src.frame(3), 1, 160), true); // 첫 IDR 전에 붙지 않게 먼저 키프레임
+    p.attach();                                     // 재생 시작: 캐시 흘림(3 영상 + 1 음성)
+    p.write(withAudio(src.frame(2), 2, 320), false);
+    p.write(withAudio(src.frame(2), 3, 480), false);
+    const size_t before = p.sent.size();
+    const uint16_t last_seq = p.video.lastSeq();
+    const uint32_t last_stamp = p.video.lastStamp();
+    auto d = p.resend(2048);
+    std::vector<RtpPacket::Ptr> resent(p.sent.begin() + before, p.sent.end());
+    bool video_only = true;
+    for (auto &r : resent) {
+        video_only = video_only && r->type == TrackVideo;
+    }
+    expect(d == GopResendDecision::kSend && resent.size() == 7 && video_only, "integration_resend_video_only_from_last_idr");
+    expect(p.pass.packets == 7 && p.pass.durationMs() == 2 * kTick / 90, "integration_measure_counts_video_and_gop_length");
+    expect(resent.front()->getSeq() == (uint16_t)(last_seq + 1) && resent.front()->getStamp() == last_stamp + 1
+               && resent.back()->getStamp() == last_stamp + 3,
+           "integration_resend_seq_stamp_continue");
+    // 재전송 뒤 라이브: 영상 seq 이어짐, 음성은 영향 없음
+    p.write(withAudio(src.frame(1), 4, 640), false);
+    auto live_v = p.sent[p.sent.size() - 2];
+    auto live_a = p.sent.back();
+    expect(live_v->getSeq() == (uint16_t)(resent.back()->getSeq() + 1) && live_v->getStamp() == last_stamp + kTick
+               && live_a->getSeq() == 4 && live_a->getStamp() == 640,
+           "integration_live_after_resend");
+    // 크기 상한: 7패킷 x 30바이트 정도 → 상한 0KB 는 「없음」, 아주 작은 상한은 초과
+    PlayerSim q;
+    Source s2(1, 0);
+    q.write(s2.frame(3), true);
+    q.attach();
+    const size_t q_before = q.sent.size();
+    expect(decideGopResend(q.pass, 1) == GopResendDecision::kNoCache, "decision_without_measure_is_nocache");
+    GopResendPass big;
+    big.begin(GopResendPass::kMeasure);
+    std::vector<RtpPacket::Ptr> unused;
+    RtpContinuity dummy;
+    std::vector<RtpPacket::Ptr> frame;
+    for (int i = 0; i < 40; ++i) {
+        auto pk = makeRtp(TrackVideo, (uint16_t)i, 0, 0);
+        pk->setCapacity(1400);
+        pk->setSize(1400);
+        memset(pk->data(), 0, pk->size());
+        pk->data()[RtpPacket::kRtpTcpHeaderSize] = (char)0x80;
+        frame.push_back(pk);
+    }
+    big.onCacheItem(*listOf(frame), true, dummy, unused);
+    big.end();
+    expect(decideGopResend(big, 32) == GopResendDecision::kOversize && decideGopResend(big, 64) == GopResendDecision::kSend
+               && decideGopResend(big, 0) == GopResendDecision::kSend,
+           "decision_oversize_by_kb_cap");
+    auto dq = q.resend(2048);
+    expect(dq == GopResendDecision::kSend && q.sent.size() == q_before + 3, "integration_resend_small_cache");
+}
+
+// 첫 묶음이 키프레임이 아니면(첫 IDR 전) 측정·송출 모두 건너뛴다.
+void testIntegrationNoIdr() {
+    PlayerSim p;
+    Source src(1, 0);
+    p.attach();
+    p.write(src.frame(2), false); // 시작 직후 키프레임 없는 캐시
+    const size_t before = p.sent.size();
+    auto d = p.resend(2048);
+    expect(d == GopResendDecision::kNoCache && p.sent.size() == before && !p.video.resending(), "integration_skip_cache_without_idr");
+    // 패스가 끝나면 콜백은 다시 라이브 경로(재전송 플래그 해제)
+    p.write(src.frame(1), false);
+    expect(!p.pass.active() && p.sent.size() == before + 1, "integration_pass_flag_cleared_after_resend");
+}
+
+// 페이싱 대기열: 예약 작업이 뒤바뀌어 불려도 앞 묶음부터 순서대로 나간다. 예정 시각은 단조 증가로 맞춘다.
+void testPacedQueueOrder() {
+    PacedSendQueue q;
+    auto mk = [](uint16_t s) { return std::vector<RtpPacket::Ptr> { makeRtp(TrackVideo, s, 0, 0) }; };
+    q.push(1000, mk(1));
+    q.push(2000, mk(2));
+    auto clamped = q.push(1500, mk(3)); // 라이브가 재전송 뒤에 줄 섬 — 앞 묶음보다 앞서지 않게
+    q.push(3000, mk(4));
+    std::vector<uint16_t> order;
+    auto send = [&](std::vector<RtpPacket::Ptr> &v) { order.push_back(v[0]->getSeq()); };
+    q.drain(2000, send); // 2000 작업이 먼저 불림 → 1,2,3(=2000 으로 올림)
+    q.drain(1000, send); // 늦게 불린 1000 작업 → 할 일 없음
+    q.drain(3000, send);
+    expect(clamped == 2000 && order == std::vector<uint16_t>({ 1, 2, 3, 4 }) && q.empty(), "paced_queue_keeps_order");
+}
+
+// 비용 측정(판정 없음): 첫 재전송 뒤 이 세션은 패킷마다 복사·재작성한다. 1200바이트 패킷 하나에 드는 시간을 찍는다.
+void measureCopyCost() {
+    constexpr int kN = 20000; // 약 24MB
+    std::vector<RtpPacket::Ptr> pkts;
+    pkts.reserve(kN);
+    for (int i = 0; i < kN; ++i) {
+        auto pk = RtpPacket::create();
+        pk->setCapacity(RtpPacket::kRtpTcpHeaderSize + 1200);
+        pk->setSize(RtpPacket::kRtpTcpHeaderSize + 1200);
+        memset(pk->data(), 0, pk->size());
+        pk->data()[RtpPacket::kRtpTcpHeaderSize] = (char)0x80;
+        pk->getHeader()->seq = htons((uint16_t)i);
+        pk->getHeader()->stamp = htonl((uint32_t)(i / 4) * kTick);
+        pk->type = TrackVideo;
+        pk->sample_rate = 90000;
+        pkts.push_back(pk);
+    }
+    auto run = [&](bool rebased) {
+        RtpContinuity st;
+        st.rewrite(pkts[0]);
+        if (rebased) {
+            st.beginResend();
+            st.rewrite(pkts[0]);
+            st.endResend();
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        uint64_t sink = 0;
+        for (int i = 1; i < kN; ++i) {
+            sink += st.rewrite(pkts[i])->getSeq();
+        }
+        auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        std::cout << (rebased ? "copy" : "pass") << "_ns_per_packet=" << (double)ns / (kN - 1) << " (sink " << sink % 7 << ")\n";
+    };
+    run(false);
+    run(true);
+}
+
 } // namespace
 
 int main() {
@@ -356,7 +598,14 @@ int main() {
     testResendAfterSwitch();
     testNoResendWithoutHistory();
     testGate();
+    testGateBackoff();
+    testFirDecision();
+    testFloorIgnoresBFrameRegression();
     testRingFlushFromLastKey();
+    testIntegrationResend();
+    testIntegrationNoIdr();
+    testPacedQueueOrder();
+    measureCopyCost();
     std::cout << "failures=" << failures << '\n';
     return failures ? 1 : 0;
 }
