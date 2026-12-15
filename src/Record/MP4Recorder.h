@@ -100,6 +100,7 @@ private:
     size_t _max_second;
     time_t _ingest_wall = 0; // 현재 입력 프레임의 수신 벽시계(0=모름 → 처리 시각)
     time_t _last_ingest_wall = 0; // 현재 파일의 마지막 프레임 수신 벽시계(End 시각 제한용, 0=모름)
+    bool _key_failed = false; // 녹화 암호화 키를 못 받아 현재 조각을 건너뜀(다음 조각 시각에 재시도)
     std::atomic<bool> _rotate_requested { false }; // 즉시 마감 요청 표시(다음 키프레임에서 조각 교체, createFile 이 내린다)
     std::atomic<time_t> _slice_start_wall { 0 };   // 현재 조각 시작 수신 벽시계(0=열린 파일 없음) — requestRotate 의 나이 판정용
     DeltaStamp _delta_stamp[TrackMax];

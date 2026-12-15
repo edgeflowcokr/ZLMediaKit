@@ -22,6 +22,7 @@
 #include "MP4Recorder.h"
 #include "Thread/WorkThreadPool.h"
 #include "MP4Muxer.h"
+#include "RecordCrypto.h"
 
 using namespace std;
 using namespace toolkit;
@@ -105,7 +106,9 @@ void MP4Recorder::createFile() {
     try {
         _muxer = std::make_shared<MP4Muxer>();
         TraceL << "Open tmp mp4 file: " << full_path_tmp;
-        _muxer->openMP4(full_path_tmp);
+        // 암호화 녹화면 키 API 에 게시 경로(full_path)를 넘기고, 사이드카는 임시 이름 옆(.<name>.mp4.efenc)에 쓴다.
+        _muxer->openMP4(full_path_tmp, _info.app, _info.stream, full_path);
+        _key_failed = false;
         for (auto &track :_tracks) {
             // 添加track  [AUTO-TRANSLATED:80ae762a]
             // Add track
@@ -113,6 +116,11 @@ void MP4Recorder::createFile() {
         }
         _full_path_tmp = full_path_tmp;
         _slice_start_wall.store(start);
+    } catch (recordcrypto::KeyUnavailable &) {
+        // 평문 저장 금지: 이 조각은 녹화하지 않는다(MP4Muxer 가 사유를 ErrorL 로 남겼다). 녹화기 실패로 올리지 않고
+        // 다음 조각 시각에 다시 키를 요청한다(inputFrame 의 _key_failed 판정).
+        _muxer = nullptr;
+        _key_failed = true;
     } catch (std::exception &ex) {
         WarnL << ex.what();
         _muxer = nullptr;
@@ -126,8 +134,10 @@ void MP4Recorder::asyncClose() {
     auto info = _info;
     auto io_trace = muxer->ioTrace();
     const time_t last_ingest = _last_ingest_wall;
+    // closeMP4 가 암호화 상태를 비우므로 먼저 읽는다. 암호화 조각이면 사이드카를 mp4 와 짝으로 지우고·옮긴다.
+    const bool encrypted = muxer->encrypted();
     TraceL << "Start close tmp mp4 file: " << full_path_tmp;
-    auto finish = [muxer, full_path_tmp, info, last_ingest, io_trace]() mutable {
+    auto finish = [muxer, full_path_tmp, info, last_ingest, io_trace, encrypted]() mutable {
         info.time_len = muxer->getDuration() / 1000.0f;
         // 关闭mp4可能非常耗时，所以要放在后台线程执行  [AUTO-TRANSLATED:a7378a11]
         // Closing mp4 can be very time-consuming, so it should be executed in the background thread
@@ -142,12 +152,26 @@ void MP4Recorder::asyncClose() {
                 // 录像文件太小，删除之  [AUTO-TRANSLATED:923d27c3]
                 // The recording file is too small, delete it
                 io_trace->measure(RecordIoOp::Remove, 0, [&]() { return File::delete_file(full_path_tmp); }, [](int r) { return r != 0; });
+                if (encrypted && File::delete_file(recordcrypto::sidecarPath(full_path_tmp), false, false) != 0) {
+                    WarnL << "[record-encrypt] 작은 조각 사이드카 삭제 실패 path=" << recordcrypto::sidecarPath(full_path_tmp);
+                }
                 return;
+            }
+            // 암호화 조각: mp4 보다 사이드카를 먼저 게시한다(사이드카 없는 암호 mp4 가 평문처럼 읽히는 순간을 없앤다).
+            const auto sidecar_tmp = recordcrypto::sidecarPath(full_path_tmp);
+            const auto sidecar_final = recordcrypto::sidecarPath(info.file_path);
+            if (encrypted && rename(sidecar_tmp.data(), sidecar_final.data()) != 0) {
+                ErrorL << "[recording-finalize-failed] 암호화 사이드카 게시 실패 source=" << sidecar_tmp << " destination=" << sidecar_final
+                       << " errno=" << errno;
+                return; // 사이드카 없이 암호 mp4 를 게시·통지하지 않는다.
             }
             // 临时文件名改成正式文件名，防止mp4未完成时被访问  [AUTO-TRANSLATED:541a6f00]
             // Change the temporary file name to the official file name to prevent access to the mp4 before it is completed
             if (io_trace->measure(RecordIoOp::Rename, 0, [&]() { return rename(full_path_tmp.data(), info.file_path.data()); }, [](int r) { return r != 0; }) != 0) {
                 ErrorL << "[recording-finalize-failed] source=" << full_path_tmp << " destination=" << info.file_path;
+                if (encrypted && rename(sidecar_final.data(), sidecar_tmp.data()) != 0) {
+                    ErrorL << "[recording-finalize-failed] 암호화 사이드카 되돌리기 실패 path=" << sidecar_final;
+                }
                 return; // Never announce a file that was not successfully published.
             }
             // End(mtime) = min(시작 + 길이, 마지막 수신 + 1초, 지금). 마감(쓰기 완료)이 큐 지연으로 늦어도 재생 타임라인
@@ -212,7 +236,9 @@ bool MP4Recorder::inputFrame(const Frame::Ptr &frame) {
         InfoL << "[record-rotate] 요청에 따라 조각 마감: stream=" << _info.stream << " file=" << _info.file_name
               << " age_sec=" << (wall_now - _info.start_time);
     }
-    if (!_muxer || ((stamp_inc > int64_t(_max_second) * 1000 || wall_due || rotate_due) && (!_have_video || frame->keyFrame()))) {
+    // 암호화 키를 못 받아 조각을 건너뛰는 중이면 다음 조각 시각까지 다시 열지 않는다(프레임마다 키 API 를 두드리지 않게).
+    const bool key_retry_wait = !_muxer && _key_failed && wall_now - _info.start_time < (time_t)_max_second;
+    if (!key_retry_wait && (!_muxer || ((stamp_inc > int64_t(_max_second) * 1000 || wall_due || rotate_due) && (!_have_video || frame->keyFrame())))) {
         // 成立条件  [AUTO-TRANSLATED:8c9c6083]
         // Conditions for establishment
         // 1、_muxer为空  [AUTO-TRANSLATED:fa236097]

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include "MP4Demuxer.h"
+#include "RecordCrypto.h"
 #include "Util/File.h"
 #include "Util/logger.h"
 #include "Extension/Factory.h"
@@ -28,6 +29,23 @@ MP4Demuxer::~MP4Demuxer() {
 void MP4Demuxer::openMP4(const string &file) {
     closeMP4();
 
+    // 공공판 암호화 녹화: 사이드카가 있으면 키 API 로 DEK 를 풀어 IDR/IRAP 구간을 복호해 내보낸다.
+    // 풀지 못하면 열기를 실패시킨다(깨진 영상을 송출하지 않는다). 사이드카가 없으면 지금과 같다.
+    const auto sidecar_path = recordcrypto::sidecarPath(file);
+    if (File::fileExist(sidecar_path)) {
+        auto sidecar = std::make_shared<recordcrypto::Sidecar>();
+        string err;
+        if (!recordcrypto::readSidecar(sidecar_path, *sidecar, err)) {
+            ErrorL << "[record-decrypt-failed] 사이드카 읽기 실패 path=" << file << " 사유=" << err;
+            throw std::runtime_error("암호화 녹화 사이드카 읽기 실패: " + file);
+        }
+        if (!recordcrypto::requestUnwrap(sidecar->wrapped, _dek, err)) {
+            ErrorL << "[record-decrypt-failed] 키 풀기 실패 path=" << file << " key_id=" << sidecar->key_id << " 사유=" << err;
+            throw std::runtime_error("암호화 녹화 키 풀기 실패: " + file);
+        }
+        _sidecar = std::move(sidecar);
+    }
+
     _mp4_file = std::make_shared<MP4FileDisk>();
     _mp4_file->openFile(file.data(), "rb+");
     _mov_reader = _mp4_file->createReader();
@@ -38,6 +56,8 @@ void MP4Demuxer::openMP4(const string &file) {
 void MP4Demuxer::closeMP4() {
     _mov_reader.reset();
     _mp4_file.reset();
+    _sidecar.reset();
+    recordcrypto::wipe(_dek);
 }
 
 int MP4Demuxer::getAllTracks() {
@@ -126,6 +146,17 @@ Frame::Ptr MP4Demuxer::readFrame(bool &keyFrame, bool &eof) {
         }
 
         case 1 : {
+            if (_sidecar) {
+                // mov_reader_read2 는 샘플 위치로 seek 해 샘플 길이만큼 읽고 멈춘다 → 샘플 시작 = 현재 위치 - 길이.
+                const int64_t end = _mp4_file->position();
+                const auto size = ctx.buffer->size();
+                if (end < (int64_t)size
+                    || !recordcrypto::decryptBuffer(_dek, *_sidecar, (uint64_t)end - size, reinterpret_cast<uint8_t *>(ctx.buffer->data()), size)) {
+                    eof = true;
+                    ErrorL << "[record-decrypt-failed] 샘플 복호 실패 — 읽기 중단 offset_end=" << end << " bytes=" << size;
+                    return nullptr;
+                }
+            }
             keyFrame = ctx.flags & MOV_AV_FLAG_KEYFREAME;
             return makeFrame(ctx.track_id, ctx.buffer, ctx.pts, ctx.dts);
         }

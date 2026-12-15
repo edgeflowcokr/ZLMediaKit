@@ -14,6 +14,7 @@
 
 #include <map>
 #include "MP4.h"
+#include "RecordCrypto.h"
 #include "Extension/Track.h"
 #include "Util/ResourcePool.h"
 
@@ -101,6 +102,9 @@ private:
 private:
     MP4FileDisk::Ptr _mp4_file;
     MP4FileDisk::Reader _mov_reader;
+    // 공공판 암호화 녹화(사이드카 `<file>.efenc`)일 때만 채워진다. _dek 는 원시 키 — 로그 금지, 닫을 때 지운다.
+    std::shared_ptr<recordcrypto::Sidecar> _sidecar;
+    std::string _dek;
     uint64_t _duration_ms = 0;
     std::unordered_map<int, Track::Ptr> _tracks;
     toolkit::ResourcePool<toolkit::BufferRaw> _buffer_pool;

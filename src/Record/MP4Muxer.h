@@ -105,6 +105,8 @@ protected:
         return _single_h264_sample_lookahead && _tracks.size() == 1 && codec == CodecH264;
     }
     virtual void onLookaheadSampleMuxed(uint64_t dts, bool key_frame) {}
+    // H.264/H.265 합친 샘플(mp4 길이 접두)을 쓰기 직전 호출. false 면 그 샘플을 쓰지 않는다(녹화 암호화 실패 시 평문 저장 금지).
+    virtual bool beforeWriteVideoSample(CodecId codec, const toolkit::Buffer::Ptr &buffer) { return true; }
 
 private:
     void stampSync();
@@ -154,22 +156,39 @@ public:
      */
     void openMP4(const std::string &file);
 
+    // 녹화 암호화([record] encrypt=1)용 문맥을 함께 준다. app/stream/published_path 는 키 API 요청 본문
+    // ({"app","stream","file_path"})에 쓰인다(published_path 비면 file). encrypt=1 인데 키를 못 받으면
+    // 파일을 만들지 않고 recordcrypto::KeyUnavailable 을 던진다.
+    void openMP4(const std::string &file, const std::string &app, const std::string &stream, const std::string &published_path);
+
     /**
      * 手动关闭文件(对象析构时会自动关闭)
      * Manually close the file (it will be closed automatically when the object is destructed)
-     
+
      * [AUTO-TRANSLATED:9ca68ff9]
      */
     void closeMP4();
 
     std::shared_ptr<RecordIoTrace> ioTrace() const { return _mp4_file ? _mp4_file->ioTrace() : nullptr; }
 
+    // 현재 파일이 암호화 녹화인가(사이드카 `<file>.efenc` 를 쓰는 중).
+    bool encrypted() const { return _encrypt != nullptr; }
+
 protected:
     MP4FileIO::Writer createWriter() override;
+    bool beforeWriteVideoSample(CodecId codec, const toolkit::Buffer::Ptr &buffer) override;
 
 private:
+    void finishEncryption();
+
+private:
+    struct Encryption;
     std::string _file_name;
+    std::string _app;
+    std::string _stream;
+    std::string _published_path;
     MP4FileDisk::Ptr _mp4_file;
+    std::shared_ptr<Encryption> _encrypt;
 };
 
 class MP4MuxerMemory : public MP4MuxerInterface{

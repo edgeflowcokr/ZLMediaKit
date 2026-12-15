@@ -576,7 +576,7 @@ std::string MultiMediaSourceMuxer::startRecord(const std::string &file_path, int
         }
     }
 
-    muxer->openMP4(path);
+    muxer->openMP4(path, _tuple.app, _tuple.stream);
     for (auto &track : MediaSink::getTracks()) {
         muxer->addTrack(track);
     }

@@ -140,6 +140,9 @@ public:
 
     std::shared_ptr<RecordIoTrace> ioTrace() const { return _io_trace; }
 
+    // 현재 파일 위치. libmov(mov_writer_write)는 샘플을 정확히 이 위치에 쓰고, 읽기는 샘플 끝에 멈춘다 — 녹화 암호화 구간 오프셋용.
+    int64_t position() { return onTell(); }
+
 protected:
     int64_t onTell() override;
     int onSeek(int64_t offset) override;

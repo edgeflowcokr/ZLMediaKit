@@ -447,6 +447,9 @@ extern const std::string kLowLatency;
 // 迫使客户端重新SETUP并切换到对应协议。目前支持FFMPEG和VLC  [AUTO-TRANSLATED:45f9cddb]
 // Force the client to re-SETUP and switch to the corresponding protocol. Currently supports FFMPEG and VLC
 extern const std::string kRtpTransportType;
+// EdgeFlowAI 공공판(1.1.1·2.5.1): RTSP 끌어오기 인증에서 MD5 Digest·Basic 을 거부하고 SHA-256 Digest(RFC 7616)만 쓴다(0|1, 기본 0).
+// 0 이어도 카메라가 algorithm=SHA-256 을 제시하면 SHA-256 을 우선한다.
+extern const std::string kDigestRejectMD5;
 } // namespace Rtsp
 
 // //////////RTMP服务器配置///////////  [AUTO-TRANSLATED:8de6f41f]
@@ -541,6 +544,11 @@ extern const std::string kQueueMaxMB;
 extern const std::string kStallToleranceMs;
 // 프로세스 전체 녹화 작업자 상한(기본 256, [8, 4096]) — 예전 하드코딩 32 대체.
 extern const std::string kMaxWorkers;
+// EdgeFlowAI 공공판: 녹화 I-프레임 암호화(0|1, 기본 0). 1 이면 새 mp4 마다 encryptKeyApi 로 DEK 를 받고,
+// 못 받으면 그 조각은 녹화하지 않는다(평문 저장 금지). 계약: Record/RecordCrypto.h.
+extern const std::string kEncrypt;
+// DEK 발급·풀기 로컬 API(http://127.0.0.1:<port>/...?secret=...). 사이드카가 있는 녹화 재송출도 이 API 로 푼다.
+extern const std::string kEncryptKeyApi;
 } // namespace Record
 
 // //////////HLS相关配置///////////  [AUTO-TRANSLATED:873cc84c]

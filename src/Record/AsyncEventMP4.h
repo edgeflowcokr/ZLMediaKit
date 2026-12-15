@@ -120,9 +120,11 @@ public:
                       }
                   },
                   std::move(report), BoundedRecordWorker::Limits::configured(), std::move(observe)) {}
-    void openMP4(const std::string& path) {
+    // app/stream 은 녹화 암호화 키 API 요청 본문용(encrypt=0 이면 쓰이지 않는다). 키를 못 받으면 muxer 가
+    // KeyUnavailable 을 던져 클립이 broken 으로 끝난다(평문 저장 금지).
+    void openMP4(const std::string& path, const std::string& app = "", const std::string& stream = "") {
         state_->path = path; // 작업자는 이후 제출(큐 mutex)로 이 값을 본다
-        submit([state = state_, path] { state->muxer.openMP4(path); });
+        submit([state = state_, path, app, stream] { state->muxer.openMP4(path, app, stream, path); });
     }
     void addTrack(const Track::Ptr& track) {
         auto copy = track->clone();

@@ -255,8 +255,11 @@ const string kKeepAliveSecond = RTSP_FIELD "keepAliveSecond";
 const string kDirectProxy = RTSP_FIELD "directProxy";
 const string kLowLatency = RTSP_FIELD"lowLatency";
 const string kRtpTransportType = RTSP_FIELD"rtpTransportType";
+const string kDigestRejectMD5 = RTSP_FIELD "digestRejectMD5";
 
 static onceToken token([]() {
+    // 공공판: 1 이면 카메라 RTSP 인증에 SHA-256 Digest 만 허용(MD5 Digest·Basic 거부). 기본 0 = 지금 동작.
+    mINI::Instance()[kDigestRejectMD5] = 0;
     // 默认Md5方式认证  [AUTO-TRANSLATED:6155d989]
     // Default Md5 authentication
     mINI::Instance()[kAuthBasic] = 0;
@@ -345,8 +348,13 @@ const string kEventPreBufferStreams = RECORD_FIELD "eventPreBufferStreams";
 const string kQueueMaxMB = RECORD_FIELD "queueMaxMB";
 const string kStallToleranceMs = RECORD_FIELD "stallToleranceMs";
 const string kMaxWorkers = RECORD_FIELD "maxWorkers";
+const string kEncrypt = RECORD_FIELD "encrypt";
+const string kEncryptKeyApi = RECORD_FIELD "encryptKeyApi";
 
 static onceToken token([]() {
+    // 공공판 녹화 I-프레임 암호화(Record/RecordCrypto.h). 기본 0 = 지금과 같은 평문 녹화.
+    mINI::Instance()[kEncrypt] = 0;
+    mINI::Instance()[kEncryptKeyApi] = "";
     mINI::Instance()[kAppName] = "record";
     mINI::Instance()[kSampleMS] = 500;
     mINI::Instance()[kFileBufSize] = 64 * 1024;
