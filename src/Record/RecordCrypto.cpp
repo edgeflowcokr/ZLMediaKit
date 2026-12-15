@@ -11,6 +11,7 @@
 #include <sstream>
 #include "Common/config.h"
 #include "Network/sockutil.h"
+#include "Util/File.h"
 #include "Util/base64.h"
 #include "Util/logger.h"
 #include "Util/util.h"
@@ -415,7 +416,8 @@ SidecarWriter::~SidecarWriter() { close(); }
 bool SidecarWriter::open(const std::string &path, const std::string &key_id, const std::string &wrapped, std::string &err) {
     close();
     _path = path;
-    _fp = fopen(path.data(), "wb");
+    // 날짜 폴더가 아직 없을 수 있다(조각마다 mp4 보다 사이드카를 먼저 연다) — create_file 이 상위 폴더를 만든다.
+    _fp = toolkit::File::create_file(path, "wb");
     if (!_fp) {
         err = "사이드카 생성 실패 path=" + path + " errno=" + std::to_string(errno);
         return false;
