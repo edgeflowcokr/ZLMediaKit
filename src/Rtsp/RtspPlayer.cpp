@@ -23,6 +23,9 @@
 #include <set>
 #include <cstring>
 #include <ctime>
+#if defined(ENABLE_OPENSSL)
+#include <openssl/evp.h>
+#endif
 
 #if defined(_WIN32)
 #include "Util/strptime_win.h"
@@ -57,6 +60,10 @@ void RtspPlayer::teardown() {
     sendTeardown();
     _md5_nonce.clear();
     _realm.clear();
+    _digest_sha256 = false;
+    _digest_qop.clear();
+    _digest_opaque.clear();
+    _digest_nc = 0;
     _sdp_track.clear();
     _session_id.clear();
     _content_base.clear();
@@ -162,11 +169,112 @@ void RtspPlayer::onError(const SockException &ex) {
     onPlayResult_l(ex, !_play_check_timer);
 }
 
+// EdgeFlowAI 공공판: SHA-256 소문자 hex(OpenSSL 없이 빌드되면 빈 문자열 → SHA-256 Digest 미지원).
+static string sha256Hex(const string &data) {
+#if defined(ENABLE_OPENSSL)
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int len = 0;
+    if (EVP_Digest(data.data(), data.size(), md, &len, EVP_sha256(), nullptr) != 1) {
+        return "";
+    }
+    static const char *digits = "0123456789abcdef";
+    string out;
+    for (unsigned int i = 0; i < len; ++i) {
+        out += digits[md[i] >> 4];
+        out += digits[md[i] & 0x0F];
+    }
+    return out;
+#else
+    (void)data;
+    return "";
+#endif
+}
+
+// WWW-Authenticate 한 줄: 「scheme k=v, k="v", ...」 → scheme 과 파라미터(키 대소문자 무시).
+static void parseAuthChallenge(const string &value, string &scheme, StrCaseMap &params) {
+    size_t i = 0;
+    while (i < value.size() && value[i] == ' ') ++i;
+    const auto start = i;
+    while (i < value.size() && value[i] != ' ') ++i;
+    scheme = value.substr(start, i - start);
+    while (i < value.size()) {
+        while (i < value.size() && (value[i] == ' ' || value[i] == ',')) ++i;
+        const auto key_start = i;
+        while (i < value.size() && value[i] != '=' && value[i] != ',') ++i;
+        string key = trim(value.substr(key_start, i - key_start));
+        string val;
+        if (i < value.size() && value[i] == '=') {
+            ++i;
+            while (i < value.size() && value[i] == ' ') ++i;
+            if (i < value.size() && value[i] == '"') {
+                ++i;
+                while (i < value.size() && value[i] != '"') {
+                    if (value[i] == '\\' && i + 1 < value.size()) ++i;
+                    val += value[i++];
+                }
+                ++i; // 닫는 따옴표
+            } else {
+                const auto val_start = i;
+                while (i < value.size() && value[i] != ',') ++i;
+                val = trim(value.substr(val_start, i - val_start));
+            }
+        }
+        if (!key.empty()) {
+            params.emplace_force(std::move(key), std::move(val));
+        }
+    }
+}
+
 // from live555
-bool RtspPlayer::handleAuthenticationFailure(const string &paramsStr) {
+bool RtspPlayer::handleAuthenticationFailure(const string &paramsStr, const Parser &parser) {
     if (!_realm.empty()) {
         // 已经认证过了  [AUTO-TRANSLATED:f2db5f9c]
         // It has been authenticated
+        return false;
+    }
+
+    // EdgeFlowAI 공공판(1.1.1·2.5.1): 카메라가 제시한 모든 WWW-Authenticate 중 SHA-256 Digest(RFC 7616)를 우선한다.
+    // digestRejectMD5=1 이면 SHA-256 이 없을 때 MD5 Digest·Basic 으로 내려가지 않고 인증을 거부한다.
+    GET_CONFIG(bool, digestRejectMD5, Rtsp::kDigestRejectMD5);
+    string offered;
+    auto challenges = parser.getHeader().equal_range("WWW-Authenticate");
+    for (auto it = challenges.first; it != challenges.second; ++it) {
+        string scheme;
+        StrCaseMap params;
+        parseAuthChallenge(it->second, scheme, params);
+        const string algorithm = params.count("algorithm") ? params["algorithm"] : "MD5";
+        offered += (offered.empty() ? "" : ",") + scheme + (strcasecmp(scheme.data(), "Digest") == 0 ? "/" + algorithm : "");
+        if (strcasecmp(scheme.data(), "Digest") != 0 || strcasecmp(algorithm.data(), "SHA-256") != 0 || !params.count("realm") || !params.count("nonce")) {
+            continue;
+        }
+        if ((*this)[Client::kRtspPwdIsMD5].as<bool>()) {
+            WarnL << "[rtsp-auth] 비밀번호가 MD5 해시로 주어져 SHA-256 Digest 를 계산할 수 없음 — SHA-256 제시를 건너뜀";
+            continue;
+        }
+        if (sha256Hex("").empty()) {
+            WarnL << "[rtsp-auth] OpenSSL 없이 빌드되어 SHA-256 Digest 를 쓸 수 없음 — SHA-256 제시를 건너뜀";
+            continue;
+        }
+        _realm = params["realm"];
+        _md5_nonce = params["nonce"];
+        _digest_sha256 = true;
+        _digest_opaque = params.count("opaque") ? params["opaque"] : "";
+        // qop 목록에 auth 가 있으면 qop=auth(nc·cnonce), 없으면 RFC 2069 형식.
+        _digest_qop.clear();
+        if (params.count("qop")) {
+            for (auto &q : split(params["qop"], ",")) {
+                if (strcasecmp(trim(q).data(), "auth") == 0) {
+                    _digest_qop = "auth";
+                }
+            }
+        }
+        _digest_nc = 0;
+        InfoL << "[rtsp-auth] SHA-256 Digest 인증 사용 realm=" << _realm << " qop=" << (_digest_qop.empty() ? "-" : _digest_qop);
+        return true;
+    }
+    if (digestRejectMD5) {
+        ErrorL << "[rtsp-auth-rejected] 공공판 digestRejectMD5=1: 카메라가 SHA-256 Digest 를 제시하지 않아 인증을 거부함(MD5 Digest·Basic 금지) "
+               << "제시=" << (offered.empty() ? "없음" : offered) << " — 카메라 설정에서 RTSP 인증을 SHA-256 Digest 로 바꿔야 한다";
         return false;
     }
 
@@ -200,7 +308,7 @@ bool RtspPlayer::handleResponse(const std::string &cmd, const Parser &parser, se
     string authInfo = parser["WWW-Authenticate"];
     // 发送DESCRIBE命令后的回复  [AUTO-TRANSLATED:39629cf0]
     // The response after sending the DESCRIBE command
-    if ((parser.status() == "401") && handleAuthenticationFailure(authInfo)) {
+    if ((parser.status() == "401") && handleAuthenticationFailure(authInfo, parser)) {
         (this->*handler)();
         return false;
     }
@@ -750,7 +858,33 @@ void RtspPlayer::sendRtspRequest(const string &cmd, const string &url, const Str
     }
 
     if (!_realm.empty() && !(*this)[Client::kRtspUser].empty()) {
-        if (!_md5_nonce.empty()) {
+        if (_digest_sha256 && !_md5_nonce.empty()) {
+            // RFC 7616 SHA-256 Digest: HA1 = H(user:realm:pass), HA2 = H(method:uri),
+            // response = H(HA1:nonce:nc:cnonce:qop:HA2)(qop=auth) 또는 H(HA1:nonce:HA2).
+            const auto &user = (*this)[Client::kRtspUser];
+            const auto ha1 = sha256Hex(user + ":" + _realm + ":" + (*this)[Client::kRtspPwd]);
+            const auto ha2 = sha256Hex(cmd + ":" + url);
+            _StrPrinter printer;
+            printer << "Digest ";
+            printer << "username=\"" << user << "\", ";
+            printer << "realm=\"" << _realm << "\", ";
+            printer << "nonce=\"" << _md5_nonce << "\", ";
+            printer << "uri=\"" << url << "\", ";
+            printer << "algorithm=SHA-256, ";
+            if (!_digest_qop.empty()) {
+                char nc[9];
+                snprintf(nc, sizeof(nc), "%08x", ++_digest_nc);
+                const auto cnonce = makeRandStr(16);
+                printer << "qop=" << _digest_qop << ", nc=" << nc << ", cnonce=\"" << cnonce << "\", ";
+                printer << "response=\"" << sha256Hex(ha1 + ":" + _md5_nonce + ":" + nc + ":" + cnonce + ":" + _digest_qop + ":" + ha2) << "\"";
+            } else {
+                printer << "response=\"" << sha256Hex(ha1 + ":" + _md5_nonce + ":" + ha2) << "\"";
+            }
+            if (!_digest_opaque.empty()) {
+                printer << ", opaque=\"" << _digest_opaque << "\"";
+            }
+            header.emplace("Authorization", printer);
+        } else if (!_md5_nonce.empty()) {
             // MD5认证  [AUTO-TRANSLATED:0640fa6a]
             // MD5 authentication
             /*

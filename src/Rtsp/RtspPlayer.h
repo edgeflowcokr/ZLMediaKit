@@ -133,7 +133,8 @@ private:
 
     void handleResSETUP(const Parser &parser, unsigned int track_idx);
     void handleResDESCRIBE(const Parser &parser);
-    bool handleAuthenticationFailure(const std::string &wwwAuthenticateParamsStr);
+    // parser 는 WWW-Authenticate 가 여러 줄일 때(SHA-256·MD5 동시 제시) 전부 보기 위해 받는다.
+    bool handleAuthenticationFailure(const std::string &wwwAuthenticateParamsStr, const Parser &parser);
     void handleResPAUSE(const Parser &parser, int type);
     using send_method_handler = void (RtspPlayer::*)(void);
     bool handleResponse(const std::string &cmd, const Parser &parser, send_method_handler handler);
@@ -183,6 +184,11 @@ private:
     // Rtsp authentication related
     std::string _md5_nonce;
     std::string _realm;
+    // EdgeFlowAI 공공판: RFC 7616 SHA-256 Digest(카메라가 algorithm=SHA-256 제시 시 우선). _md5_nonce 가 그 nonce 를 담는다.
+    bool _digest_sha256 = false;
+    std::string _digest_qop;    // "auth" 또는 빈 값(RFC 2069 형식)
+    std::string _digest_opaque;
+    uint32_t _digest_nc = 0;
     //rtsp info
     std::string _session_id;
     uint32_t _cseq_send = 1;
